@@ -1,0 +1,80 @@
+diff --git a/Platform/RaspberryPi/RPi5/Drivers/RpiPlatformDxe/Peripherals.c b/Platform/RaspberryPi/RPi5/Drivers/RpiPlatformDxe/Peripherals.c
+index e3410ae..f46f739 100644
+--- a/Platform/RaspberryPi/RPi5/Drivers/RpiPlatformDxe/Peripherals.c
++++ b/Platform/RaspberryPi/RPi5/Drivers/RpiPlatformDxe/Peripherals.c
+@@ -17,6 +17,7 @@
+ #include <Library/UefiRuntimeServicesTableLib.h>
+ #include <Protocol/BrcmStbSdhciDevice.h>
+ 
++#include <Library/IoLib.h>
+ #include "Peripherals.h"
+ #include "ConfigTable.h"
+ #include "RpiPlatformDxe.h"
+@@ -89,28 +90,58 @@ InitGpioPinctrls (
+   GpioInitialize (IsD0);
+   DEBUG ((DEBUG_INFO, "GPIO: using BCM2712 %a register layout\n", IsD0 ? "D0" : "C1"));
+ 
+-  // SD card detect
+-  GpioSetFunction (BCM2712_GIO_AON, 5, GIO_AON_PIN5_ALT_SD_CARD_G);
+-  GpioSetPull (BCM2712_GIO_AON, 5, BCM2712_GPIO_PIN_PULL_UP);
++  // CM5PATCH v6: board type from the revision code (bits 4..11): 0x18 CM5, 0x1A CM5 Lite.
++  if ((((mBoardRevisionCode >> 4) & 0xFF) == 0x18) || (((mBoardRevisionCode >> 4) & 0xFF) == 0x1A)) {
++    // CM5: AON5/6 drive the antenna switch (Linux ant1-hog high, ant2-hog low = PCB antenna).
++    GpioWrite (BCM2712_GIO_AON, 5, TRUE);
++    GpioSetDirection (BCM2712_GIO_AON, 5, BCM2712_GPIO_PIN_OUTPUT);
++    GpioWrite (BCM2712_GIO_AON, 6, FALSE);
++    GpioSetDirection (BCM2712_GIO_AON, 6, BCM2712_GPIO_PIN_OUTPUT);
++    // No card-detect wire on CM5: treat the TF slot like Linux `broken-cd` (force presence).
++    mSdController.IsSlotRemovable = FALSE;
++  } else {
++    // SD card detect
++    GpioSetFunction (BCM2712_GIO_AON, 5, GIO_AON_PIN5_ALT_SD_CARD_G);
++    GpioSetPull (BCM2712_GIO_AON, 5, BCM2712_GPIO_PIN_PULL_UP);
++  }
+ 
+   // Route SDIO to Wi-Fi
+-  GpioSetFunction (BCM2712_GIO, 30, GIO_PIN30_ALT_SD2);
++  // CM5PATCH: on BCM2712 D0 the sd2 function is fsel 1 on GPIO30-35 (Linux pinctrl-bcm2712.c
++  // D0 table); the GIO_PINxx_ALT_SD2 enums (4/3) are the C0 numbers and leave the pins unrouted.
++  GpioSetFunction (BCM2712_GIO, 30, IsD0 ? 1 : GIO_PIN30_ALT_SD2);
+   GpioSetPull (BCM2712_GIO, 30, BCM2712_GPIO_PIN_PULL_NONE);
+-  GpioSetFunction (BCM2712_GIO, 31, GIO_PIN31_ALT_SD2);
++  GpioSetFunction (BCM2712_GIO, 31, IsD0 ? 1 : GIO_PIN31_ALT_SD2);
+   GpioSetPull (BCM2712_GIO, 31, BCM2712_GPIO_PIN_PULL_UP);
+-  GpioSetFunction (BCM2712_GIO, 32, GIO_PIN32_ALT_SD2);
++  GpioSetFunction (BCM2712_GIO, 32, IsD0 ? 1 : GIO_PIN32_ALT_SD2);
+   GpioSetPull (BCM2712_GIO, 32, BCM2712_GPIO_PIN_PULL_UP);
+-  GpioSetFunction (BCM2712_GIO, 33, GIO_PIN33_ALT_SD2);
++  GpioSetFunction (BCM2712_GIO, 33, IsD0 ? 1 : GIO_PIN33_ALT_SD2);
+   GpioSetPull (BCM2712_GIO, 33, BCM2712_GPIO_PIN_PULL_UP);
+-  GpioSetFunction (BCM2712_GIO, 34, GIO_PIN34_ALT_SD2);
++  GpioSetFunction (BCM2712_GIO, 34, IsD0 ? 1 : GIO_PIN34_ALT_SD2);
+   GpioSetPull (BCM2712_GIO, 34, BCM2712_GPIO_PIN_PULL_UP);
+-  GpioSetFunction (BCM2712_GIO, 35, GIO_PIN35_ALT_SD2);
++  GpioSetFunction (BCM2712_GIO, 35, IsD0 ? 1 : GIO_PIN35_ALT_SD2);
+   GpioSetPull (BCM2712_GIO, 35, BCM2712_GPIO_PIN_PULL_UP);
+ 
+   // wl_on_reg
+   GpioWrite (BCM2712_GIO, 28, TRUE);
+   GpioSetDirection (BCM2712_GIO, 28, BCM2712_GPIO_PIN_OUTPUT);
+ 
++  // CM5PATCH: the Wi-Fi SDIO host (SDIO2) is never handed to BrcmStbSdhciDxe, so nothing
++  // forces its card-detect. Windows sdbus then never sees the fixed CYW43455. Do what
++  // Linux sdhci-brcmstb does for a non-removable slot: force SDCD_N low (present) and
++  // let the PHY DLL clock the host for DDR50.
++  MmioAndThenOr32 (BCM2712_BRCMSTB_SDIO2_CFG_BASE + 0x0 /* SDIO_CFG_CTRL */,
++                   ~(UINT32)BIT30 /* SDCD_N_TEST_LEV */, BIT31 /* SDCD_N_TEST_EN */);
++  // NOTE: do NOT touch SDIO_CFG_MAX_50MHZ_MODE here. Linux only switches to the PHY DLL
++  // clock when SDR50/SDR104 are enabled; the Wi-Fi node only has DDR50. With the override
++  // set, every SDIO response came back with end-bit errors (sdbus ETW 2026-11-13).
++  // Controller base clock / timer capability, as Linux writes it: FMUL=3, 200 MHz.
++  // Linux CM5 ground truth for this block: CTRL=0x80003c03 PIN_SEL=2 CQ_CAP=0x30c8 MAX_50MHZ=0.
++  MmioWrite32 (BCM2712_BRCMSTB_SDIO2_CFG_BASE + 0x4C /* SDIO_CFG_CQ_CAPABILITY */, (3 << 12) | 200);
++  // Linux sdhci_bcm2712_set_clock() also routes the SD pins to the host on every clock
++  // change (SD_PIN_SEL = SD). A generic SDHCI driver (Windows sdbus) never does that.
++  MmioAndThenOr32 (BCM2712_BRCMSTB_SDIO2_CFG_BASE + 0x44 /* SDIO_CFG_SD_PIN_SEL */,
++                   ~(UINT32)(BIT1 | BIT0), BIT1 /* SD */);
++
+   return EFI_SUCCESS;
+ }
+ 
