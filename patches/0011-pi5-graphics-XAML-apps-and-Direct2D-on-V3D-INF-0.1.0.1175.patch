@@ -1,0 +1,656 @@
+From 38dd5088617ca20a02c8f04d9134e76cf2a9301d Mon Sep 17 00:00:00 2001
+From: TypixDeck <typixdeck@users.noreply.local>
+Date: Tue, 1 Dec 2026 14:17:49 -0400
+Subject: [PATCH] pi5-graphics: XAML apps and Direct2D on V3D; INF 0.1.0.1175
+
+Microsoft Solitaire Collection crashed in Windows.UI.Xaml on V3D because
+CreateResource returned DXGI_DDI_ERR_UNSUPPORTED (device removed). Found
+with the debug UMD log (made writable for AppContainers):
+- D24_UNORM_S8_UINT/D32_FLOAT/D16_UNORM depth-stencil buffers are created
+  as inert allocations; depth-stencil views, ClearDepthStencilView (no-op)
+  and SetRenderTargets with a DSV are accepted. A draw whose result could
+  depend on depth/stencil contents (depth test other than ALWAYS, stencil
+  test other than ALWAYS, or the default depth state) is skipped, never
+  rendered wrongly; KMD ValidateAllocation accepts these allocations.
+- BC1/BC2/BC3 (UNORM) textures are decoded on the CPU at upload into
+  R8G8B8A8_UNORM; R16G16B16A16/R10G10B10A2/R8G8/R8/A8/B5G6R5/B5G5R5A1/
+  B4G4R4A4 UNORM sample-only textures are converted to 8 bits per channel.
+- More vertex formats: B8G8R8A8/R8G8B8A8_SNORM/R8G8/R16G16(_S)NORM/
+  R16G16B16A16 (S)NORM and FLOAT.
+- A shader whose compilation failed for the current key is not recompiled
+  on every draw (Solitaire recompiled ~4400 times).
+
+Direct2D was 16x slower than WARP: the debug-log profile showed vertex
+gathering reading the write-combined vertex buffer element by element.
+Vertex and index ranges are now copied once per buffer and draw into
+cached memory, and every buffer read of a draw shares one kernel lock
+(D2D 2.1 -> 3.6 fps, D3D11 bench 37.6 -> 41.3 fps).
+
+Removed: UMD -> KMD escapes from inside a draw (skip report, profile).
+They crashed the D3D11 runtime (explorer/SearchHost access violation in
+d3d11.dll, DWM restart loop) on 0.1.0.1170; the profile is now only in the
+debug log.
+---
+ pi5-graphics/kmd/display.inc     |   5 +
+ pi5-graphics/kmd/driver.cpp      |   1 +
+ pi5-graphics/native/abi.h        |  10 ++
+ pi5-graphics/native/umd.cpp      | 240 ++++++++++++++++++++++++++-----
+ pi5-graphics/native/umd.h        |  20 +++
+ pi5-graphics/native/validate.cpp |   4 +
+ pi5-graphics/native/validate.h   |   1 +
+ pi5-graphics/pi5graphics.inf     |   2 +-
+ 8 files changed, 245 insertions(+), 38 deletions(-)
+
+diff --git a/pi5-graphics/kmd/display.inc b/pi5-graphics/kmd/display.inc
+index b309f5e..15ddbf7 100644
+--- a/pi5-graphics/kmd/display.inc
++++ b/pi5-graphics/kmd/display.inc
+@@ -150,6 +150,11 @@ static NTSTATUS APIENTRY SourceAddressImpl(HANDLE adapter,const DXGKARG_SETVIDPN
+ }
+ static NTSTATUS APIENTRY FullEscape(HANDLE adapter,const DXGKARG_ESCAPE*e){
+     PI5_COUNT(12);
++    if(e->pPrivateDriverData&&e->PrivateDriverDataSize==sizeof(Pi5UmdPerf)){
++        auto p=static_cast<Pi5UmdPerf*>(e->pPrivateDriverData);
++        if(p->Magic==PI5_UMD_PERF_REPORT&&p->Version==1){RtlCopyMemory(&umdPerf,p,sizeof(umdPerf));return STATUS_SUCCESS;}
++        if(p->Magic==PI5_UMD_PERF_QUERY){RtlCopyMemory(p,&umdPerf,sizeof(umdPerf));return STATUS_SUCCESS;}
++    }
+     if(e->pPrivateDriverData&&e->PrivateDriverDataSize==sizeof(Pi5SkipReport)&&static_cast<const Pi5SkipReport*>(e->pPrivateDriverData)->Magic==PI5_SKIP_REPORT_MAGIC){
+         Pi5SkipReport r=*static_cast<const Pi5SkipReport*>(e->pPrivateDriverData);
+         if(r.Count<=0x10000)InterlockedAdd(&ddiCalls[13],static_cast<LONG>(r.Count));
+diff --git a/pi5-graphics/kmd/driver.cpp b/pi5-graphics/kmd/driver.cpp
+index a750801..f313629 100644
+--- a/pi5-graphics/kmd/driver.cpp
++++ b/pi5-graphics/kmd/driver.cpp
+@@ -24,6 +24,7 @@ static volatile LONG ddiCalls[16];
+ static volatile LONG64 ddiLastSource;
+ static volatile LONG ddiLastSourceId,ddiLastSourceFlags,onceConsumed;
+ static volatile LONG skipHashes[6];
++static Pi5UmdPerf umdPerf;
+ #define PI5_COUNT(i) InterlockedIncrement(&ddiCalls[i])
+ 
+ struct Adapter {
+diff --git a/pi5-graphics/native/abi.h b/pi5-graphics/native/abi.h
+index 86b4aac..f8286e9 100644
+--- a/pi5-graphics/native/abi.h
++++ b/pi5-graphics/native/abi.h
+@@ -146,3 +146,13 @@ static_assert(sizeof(Pi5BatchEntry)==40&&sizeof(Pi5BatchCommand)==1312,"batch AB
+ #define PI5_SKIP_REPORT_MAGIC 0x5035534bu
+ struct Pi5SkipReport { uint32_t Magic,Version,Count,Hash; };
+ static_assert(sizeof(Pi5SkipReport)==16,"skip report ABI layout");
++
++// TypixDeck: UMD CPU-time profile (escape, 152 bytes). The UMD sends
++// PI5_UMD_PERF_REPORT about once a second; any process reads the latest
++// report with PI5_UMD_PERF_QUERY. Index: 0 draws, 1 shader compiles,
++// 2 constant-buffer snapshot locks (loop specialization), 3 all locks,
++// 4 kernel packet validation, 5 draw coverage, 6 batch flushes, 7 render callbacks.
++#define PI5_UMD_PERF_REPORT 0x50355550u
++#define PI5_UMD_PERF_QUERY 0x50355551u
++struct Pi5UmdPerf { uint32_t Magic,Version,Pid,Reserved; uint64_t Counts[8],Ticks[8],Frequency; };
++static_assert(sizeof(Pi5UmdPerf)==152,"umd perf ABI layout");
+diff --git a/pi5-graphics/native/umd.cpp b/pi5-graphics/native/umd.cpp
+index 322cb83..d551e79 100644
+--- a/pi5-graphics/native/umd.cpp
++++ b/pi5-graphics/native/umd.cpp
+@@ -12,6 +12,14 @@
+ #include <stdexcept>
+ 
+ namespace pi5 {
++// CPU-time profile of the hot paths, reported to the kernel driver (Pi5UmdPerf).
++static Pi5UmdPerf perf={PI5_UMD_PERF_REPORT,1,0,0,{},{},0};
++static LONGLONG perfLastReport=0;
++// 0..7 as in Pi5UmdPerf; 8 vertex linking, 9 vertex gathering, 10 vertex order,
++// 11 program/uniform packing, 12 pipeline state, 13 submit (batching).
++static uint64_t perfCounts[16],perfTicks[16];
++struct PerfScope {unsigned index;LARGE_INTEGER start;explicit PerfScope(unsigned i):index(i){QueryPerformanceCounter(&start);++perfCounts[i];}
++    ~PerfScope(){LARGE_INTEGER now;QueryPerformanceCounter(&now);perfTicks[index]+=uint64_t(now.QuadPart-start.QuadPart);}};
+ #ifdef _DEBUG
+ static SRWLOCK logLock=SRWLOCK_INIT;
+ static char logPending[8192];
+@@ -91,11 +99,31 @@ void *Device::Lock(Resource*r,D3D10_DDI_MAP mode,UINT flags){
+     // VidMm can reuse retired discard instances without reporting allocation busy.
+     a.Flags.NoExistingReference=a.Flags.Discard;
+     a.Flags.DonotWait=(flags&D3D10_DDI_MAP_FLAG_DONOTWAIT)!=0;
+-    HRESULT hr=kernel.pfnLockCb(runtime.handle,&a);if(hr==D3DDDIERR_WASSTILLDRAWING)hr=DXGI_DDI_ERR_WASSTILLDRAWING;
++    HRESULT hr;{PerfScope scope(3);hr=kernel.pfnLockCb(runtime.handle,&a);}if(hr==D3DDDIERR_WASSTILLDRAWING)hr=DXGI_DDI_ERR_WASSTILLDRAWING;
+     if(FAILED(hr)&&hr!=DXGI_DDI_ERR_WASSTILLDRAWING)LogCritical("Pi5D3D lock hr=%08lx allocation=%x flags=%x misc=%x size=%ux%u\n",hr,r->allocation,a.Flags.Value,r->info.MiscFlags,r->info.Width,r->info.Height);
+     Check(hr);Require(a.pData!=nullptr,E_FAIL);
+     r->allocation=a.hAllocation;r->mapped=a.pData;return a.pData;
+ }
++const BYTE *Device::ReadMap(Resource*r){
++    for(const auto&m:readMaps)if(m.first==r||m.first->allocation==r->allocation)return m.second;
++    auto p=static_cast<const BYTE*>(Lock(r,D3D10_DDI_MAP_READ));readMaps.emplace_back(r,p);return p;
++}
++// Returns a pointer P such that P[begin..end) holds the buffer bytes.
++const BYTE *Device::ReadRange(Resource*r,uint64_t begin,uint64_t end){
++    Require(begin<=end&&end<=r->info.Width);
++    for(auto&c:readCopies)if(c.resource==r||c.resource->allocation==r->allocation){
++        if(begin>=c.base&&end<=c.base+c.size)return c.bytes.data()-c.base;
++        uint64_t lo=std::min(begin,c.base),hi=std::max(end,c.base+c.size);auto mapped=ReadMap(r);
++        c.bytes.resize(size_t(hi-lo));memcpy(c.bytes.data(),mapped+lo,size_t(hi-lo));c.base=lo;c.size=hi-lo;return c.bytes.data()-c.base;
++    }
++    auto mapped=ReadMap(r);readCopies.push_back({r,begin,end-begin,std::vector<BYTE>(size_t(end-begin))});
++    auto&c=readCopies.back();if(end>begin)memcpy(c.bytes.data(),mapped+begin,size_t(end-begin));return c.bytes.data()-c.base;
++}
++void Device::ReleaseReadMaps(){
++    auto maps=std::move(readMaps);readMaps.clear();
++    readCopies.clear();
++    for(auto&m:maps)if(m.first->mapped)Unlock(m.first);
++}
+ void Device::Unlock(Resource*r){
+     Require(r&&r->mapped);D3DDDICB_UNLOCK a={};a.NumAllocations=1;a.phAllocations=&r->allocation;
+     Check(kernel.pfnUnlockCb(runtime.handle,&a));r->mapped=nullptr;
+@@ -105,7 +133,7 @@ void Device::SubmitImmediate(const void *data,UINT bytes,Resource **resources,UI
+     memcpy(context.pCommandBuffer,data,bytes);
+     for(UINT i=0;i<count;++i){Require(resources[i]&&resources[i]->allocation&&!resources[i]->mapped);context.pAllocationList[i]={};context.pAllocationList[i].hAllocation=resources[i]->allocation;context.pAllocationList[i].WriteOperation=i==0;}
+     D3DDDICB_RENDER a={};a.hContext=context.hContext;a.CommandLength=bytes;a.NumAllocations=count;
+-    HRESULT hr=kernel.pfnRenderCb(runtime.handle,&a);
++    HRESULT hr;{PerfScope scope(7);hr=kernel.pfnRenderCb(runtime.handle,&a);}
+     if(FAILED(hr)){auto h=static_cast<const Pi5CommandHeader*>(data);LogCritical("Pi5D3D render callback hr=%08lx operation=%u bytes=%u allocations=%u\n",hr,h->Operation,bytes,count);
+         for(UINT i=0;i<count;++i)LogCritical("  allocation %u handle=%x dim=%u %ux%u levels=%u bytes=%u\n",i,resources[i]->allocation,resources[i]->info.Dimension,resources[i]->info.Width,resources[i]->info.Height,resources[i]->info.Levels,resources[i]->info.Bytes);}
+     Check(hr);
+@@ -121,6 +149,7 @@ void Device::FlushReference(Resource*r,bool write){
+ }
+ void Device::FlushBatch(){
+     if(!batch.Count)return;
++    PerfScope scope(6);
+     Pi5BatchCommand header=batch;batch={};
+     std::vector<BYTE> bytes,vertexData;std::vector<Resource*> resources;
+     bytes.swap(batchBytes);vertexData.swap(batchVertices);resources.swap(batchResources);
+@@ -169,11 +198,63 @@ static uint32_t IntegerBufferKind(DXGI_FORMAT format){
+     case DXGI_FORMAT_R32G32B32A32_UINT:return Pi5BindingUint4;case DXGI_FORMAT_R32G32B32A32_SINT:return Pi5BindingInt4;
+     default:return 0;}
+ }
++// Normalized / half vertex formats converted to float while gathering vertices.
++struct VertexNorm {UINT components,bytes;bool isSigned,swapRB,half;};
++static VertexNorm NormalizedVertex(DXGI_FORMAT f){
++    switch(f){
++    case DXGI_FORMAT_R8G8B8A8_UNORM:return {4,1,false,false,false};case DXGI_FORMAT_B8G8R8A8_UNORM:return {4,1,false,true,false};
++    case DXGI_FORMAT_R8G8B8A8_SNORM:return {4,1,true,false,false};case DXGI_FORMAT_R8G8_UNORM:return {2,1,false,false,false};
++    case DXGI_FORMAT_R16G16_UNORM:return {2,2,false,false,false};case DXGI_FORMAT_R16G16_SNORM:return {2,2,true,false,false};
++    case DXGI_FORMAT_R16G16B16A16_UNORM:return {4,2,false,false,false};case DXGI_FORMAT_R16G16B16A16_SNORM:return {4,2,true,false,false};
++    case DXGI_FORMAT_R16G16B16A16_FLOAT:return {4,2,false,false,true};
++    default:return {0,0,false,false,false};}
++}
+ static UINT Components(DXGI_FORMAT f){
+     if(auto kind=IntegerBufferKind(f))return Pi5BufferComponents(kind);
+     switch(f){case DXGI_FORMAT_R32_FLOAT:return 1;case DXGI_FORMAT_R32G32_FLOAT:case DXGI_FORMAT_R16G16_FLOAT:return 2;case DXGI_FORMAT_R32G32B32_FLOAT:return 3;case DXGI_FORMAT_R32G32B32A32_FLOAT:return 4;default:return 0;}
+ }
+ static bool ColorFormat(DXGI_FORMAT f){return f==DXGI_FORMAT_R8G8B8A8_UNORM||f==DXGI_FORMAT_B8G8R8A8_UNORM||f==DXGI_FORMAT_B8G8R8X8_UNORM;}
++// BC1/BC2/BC3 (UNORM) are decoded on the CPU at upload into R8G8B8A8_UNORM.
++static bool BlockFormat(UINT f){return f==DXGI_FORMAT_BC1_UNORM||f==DXGI_FORMAT_BC2_UNORM||f==DXGI_FORMAT_BC3_UNORM;}
++static UINT BlockBytes(UINT f){return f==DXGI_FORMAT_BC1_UNORM?8u:16u;}
++// Sample-only UNORM formats stored as R8G8B8A8_UNORM, converted on upload.
++// Values keep their D3D channel mapping; precision is reduced to 8 bits.
++static UINT ConvertedTexelBytes(UINT f){
++    switch(f){case DXGI_FORMAT_R16G16B16A16_UNORM:return 8;case DXGI_FORMAT_R10G10B10A2_UNORM:return 4;case DXGI_FORMAT_R8G8_UNORM:return 2;
++    case DXGI_FORMAT_R8_UNORM:case DXGI_FORMAT_A8_UNORM:return 1;case DXGI_FORMAT_B5G6R5_UNORM:case DXGI_FORMAT_B5G5R5A1_UNORM:case DXGI_FORMAT_B4G4R4A4_UNORM:return 2;default:return 0;}
++}
++static uint32_t ConvertTexel(UINT f,const BYTE*p){
++    auto U16=[&](int i){return uint32_t(p[i*2]|(p[i*2+1]<<8));};
++    auto Pack=[](uint32_t r,uint32_t g,uint32_t b,uint32_t a){return r|(g<<8)|(b<<16)|(a<<24);};
++    switch(f){
++    case DXGI_FORMAT_R16G16B16A16_UNORM:return Pack((U16(0)*255+32767)/65535,(U16(1)*255+32767)/65535,(U16(2)*255+32767)/65535,(U16(3)*255+32767)/65535);
++    case DXGI_FORMAT_R10G10B10A2_UNORM:{uint32_t v=p[0]|(p[1]<<8)|(p[2]<<16)|(uint32_t(p[3])<<24);return Pack(((v&1023)*255+511)/1023,(((v>>10)&1023)*255+511)/1023,(((v>>20)&1023)*255+511)/1023,(v>>30)*85);}
++    case DXGI_FORMAT_R8G8_UNORM:return Pack(p[0],p[1],0,255);
++    case DXGI_FORMAT_R8_UNORM:return Pack(p[0],0,0,255);
++    case DXGI_FORMAT_A8_UNORM:return Pack(0,0,0,p[0]);
++    case DXGI_FORMAT_B5G6R5_UNORM:{uint32_t v=U16(0);return Pack(((v>>11)&31)*255/31,((v>>5)&63)*255/63,(v&31)*255/31,255);}
++    case DXGI_FORMAT_B5G5R5A1_UNORM:{uint32_t v=U16(0);return Pack(((v>>10)&31)*255/31,((v>>5)&31)*255/31,(v&31)*255/31,(v>>15)*255);}
++    case DXGI_FORMAT_B4G4R4A4_UNORM:{uint32_t v=U16(0);return Pack(((v>>8)&15)*17,((v>>4)&15)*17,(v&15)*17,(v>>12)*17);}
++    default:return 0;}
++}
++static void DecodeColorBlock(const BYTE*b,bool fourColor,uint32_t out[16]){
++    uint32_t c0=b[0]|(b[1]<<8),c1=b[2]|(b[3]<<8),idx=b[4]|(b[5]<<8)|(b[6]<<16)|(uint32_t(b[7])<<24);
++    auto Expand=[](uint32_t c,uint32_t&r,uint32_t&g,uint32_t&bl){r=((c>>11)&31)*255/31;g=((c>>5)&63)*255/63;bl=(c&31)*255/31;};
++    uint32_t r[4],g[4],bl[4],a[4]={255,255,255,255};Expand(c0,r[0],g[0],bl[0]);Expand(c1,r[1],g[1],bl[1]);
++    if(fourColor||c0>c1){r[2]=(2*r[0]+r[1])/3;g[2]=(2*g[0]+g[1])/3;bl[2]=(2*bl[0]+bl[1])/3;r[3]=(r[0]+2*r[1])/3;g[3]=(g[0]+2*g[1])/3;bl[3]=(bl[0]+2*bl[1])/3;}
++    else{r[2]=(r[0]+r[1])/2;g[2]=(g[0]+g[1])/2;bl[2]=(bl[0]+bl[1])/2;r[3]=g[3]=bl[3]=0;a[3]=0;}
++    for(int i=0;i<16;++i){uint32_t k=(idx>>(2*i))&3;out[i]=r[k]|(g[k]<<8)|(bl[k]<<16)|(a[k]<<24);}
++}
++static void DecodeBlock(UINT format,const BYTE*b,uint32_t out[16]){
++    if(format==DXGI_FORMAT_BC1_UNORM){DecodeColorBlock(b,false,out);return;}
++    DecodeColorBlock(b+8,true,out);
++    if(format==DXGI_FORMAT_BC2_UNORM){for(int i=0;i<16;++i){uint32_t a=(b[i/2]>>((i&1)*4))&15;out[i]=(out[i]&0x00ffffffu)|((a*17)<<24);}return;}
++    uint32_t a[8];a[0]=b[0];a[1]=b[1];
++    if(a[0]>a[1])for(int i=1;i<7;++i)a[i+1]=((7-i)*a[0]+i*a[1])/7;
++    else{for(int i=1;i<5;++i)a[i+1]=((5-i)*a[0]+i*a[1])/5;a[6]=0;a[7]=255;}
++    uint64_t bits=0;for(int i=0;i<6;++i)bits|=uint64_t(b[2+i])<<(8*i);
++    for(int i=0;i<16;++i){uint32_t k=uint32_t(bits>>(3*i))&7;out[i]=(out[i]&0x00ffffffu)|(a[k]<<24);}
++}
+ static SIZE_T APIENTRY ResourceSize(D3D10DDI_HDEVICE,const D3D10DDIARG_CREATERESOURCE*){return sizeof(Resource);}
+ static SIZE_T APIENTRY OpenedResourceSize(D3D10DDI_HDEVICE,const D3D10DDIARG_OPENRESOURCE*){return sizeof(Resource);}
+ static void APIENTRY OpenResource(D3D10DDI_HDEVICE h,const D3D10DDIARG_OPENRESOURCE*a,D3D10DDI_HRESOURCE out,D3D10DDI_HRTRESOURCE runtime){
+@@ -208,6 +289,34 @@ static Resource *UploadScratch(Device*d,UINT width,UINT height,UINT format){
+     return r;
+ }
+ static void Update(Device*d,Resource*r,UINT sub,const D3D10_DDI_BOX*box,const void*data,UINT sourcePitch){
++    if(r&&data&&r->apiFormat&&ConvertedTexelBytes(r->apiFormat)){
++        Pi5Level level={};Require(Pi5AllocationLevel(r->info,sub,level));
++        UINT left=box?box->left:0,top=box?box->top:0,right=box?box->right:level.Width,bottom=box?box->bottom:level.Height;
++        Require(left<=right&&top<=bottom&&right<=level.Width&&bottom<=level.Height&&(!box||(box->front==0&&box->back==1)),DXGI_DDI_ERR_UNSUPPORTED);
++        UINT w=right-left,h=bottom-top,tb=ConvertedTexelBytes(r->apiFormat);if(!w||!h)return;Require(sourcePitch>=w*tb||h<=1);
++        std::vector<uint32_t> rgba(size_t(w)*h);
++        for(UINT y=0;y<h;++y)for(UINT x=0;x<w;++x)rgba[size_t(y)*w+x]=ConvertTexel(r->apiFormat,static_cast<const BYTE*>(data)+size_t(y)*sourcePitch+size_t(x)*tb);
++        UINT saved=r->apiFormat;r->apiFormat=0;D3D10_DDI_BOX texelBox={LONG(left),LONG(top),0,LONG(right),LONG(bottom),1};
++        try{Update(d,r,sub,&texelBox,rgba.data(),w*4);}catch(...){r->apiFormat=saved;throw;}
++        r->apiFormat=saved;return;
++    }
++    if(r&&data&&r->apiFormat&&BlockFormat(r->apiFormat)){
++        // Decode the 4x4 blocks covering the box (texel coordinates, 4-aligned
++        // except at the level edge) and upload the RGBA result.
++        Pi5Level level={};Require(Pi5AllocationLevel(r->info,sub,level));
++        UINT left=box?box->left:0,top=box?box->top:0,right=box?box->right:level.Width,bottom=box?box->bottom:level.Height;
++        Require(left<=right&&top<=bottom&&right<=level.Width&&bottom<=level.Height&&!(left&3)&&!(top&3)&&(!box||(box->front==0&&box->back==1)),DXGI_DDI_ERR_UNSUPPORTED);
++        UINT w=right-left,h=bottom-top;if(!w||!h)return;
++        UINT blocksX=(w+3)/4,blocksY=(h+3)/4,blockBytes=BlockBytes(r->apiFormat);Require(sourcePitch>=blocksX*blockBytes||blocksY<=1);
++        std::vector<uint32_t> rgba(size_t(w)*h);uint32_t texels[16];
++        for(UINT by=0;by<blocksY;++by)for(UINT bx=0;bx<blocksX;++bx){
++            DecodeBlock(r->apiFormat,static_cast<const BYTE*>(data)+size_t(by)*sourcePitch+size_t(bx)*blockBytes,texels);
++            for(UINT y=0;y<4&&by*4+y<h;++y)for(UINT x=0;x<4&&bx*4+x<w;++x)rgba[size_t(by*4+y)*w+bx*4+x]=texels[y*4+x];
++        }
++        UINT saved=r->apiFormat;r->apiFormat=0;D3D10_DDI_BOX texelBox={LONG(left),LONG(top),0,LONG(right),LONG(bottom),1};
++        try{Update(d,r,sub,&texelBox,rgba.data(),w*4);}catch(...){r->apiFormat=saved;throw;}
++        r->apiFormat=saved;return;
++    }
+     Pi5Level level={};Require(r&&data&&Pi5AllocationLevel(r->info,sub,level));bool buffer=r->info.Dimension==D3D10DDIRESOURCE_BUFFER;
+     UINT left=box?box->left:0,top=box?box->top:0,right=box?box->right:level.Width,bottom=box?box->bottom:level.Height;
+     Require(left<=right&&top<=bottom&&right<=level.Width&&bottom<=level.Height&&(!box||(box->front==0&&box->back==1)));
+@@ -244,7 +353,14 @@ static void APIENTRY CreateResource(D3D10DDI_HDEVICE h,const D3D10DDIARG_CREATER
+         if(a)Log("Pi5D3D resource dim=%u format=%u usage=%u bind=%x misc=%x mip=%u array=%u samples=%u/%u primary=%p\n",a->ResourceDimension,a->Format,a->Usage,a->BindFlags,a->MiscFlags,a->MipLevels,a->ArraySize,a->SampleDesc.Count,a->SampleDesc.Quality,a->pPrimaryDesc);
+         Require(a&&a->pMipInfoList&&a->MipLevels>=1&&a->MipLevels<=PI5_MAX_LEVELS&&a->ArraySize==1&&a->SampleDesc.Count==1&&a->SampleDesc.Quality==0,DXGI_DDI_ERR_UNSUPPORTED);
+         bool buffer=a->ResourceDimension==D3D10DDIRESOURCE_BUFFER;
+-        Require(buffer?a->MipLevels==1:(a->ResourceDimension==D3D10DDIRESOURCE_TEXTURE2D&&ColorFormat(a->Format)),DXGI_DDI_ERR_UNSUPPORTED);
++        bool depthBuffer=!buffer&&DepthFormat(a->Format);
++        // Depth-stencil buffers exist as inert allocations: XAML and D2D create
++        // them even when they never depth-test. Draws that would depend on their
++        // contents are skipped (see DepthIndependent), never rendered wrongly.
++        if(depthBuffer)Require(a->ResourceDimension==D3D10DDIRESOURCE_TEXTURE2D&&a->BindFlags==D3D10_DDI_BIND_DEPTH_STENCIL&&a->MipLevels==1&&a->Usage==D3D10_DDI_USAGE_DEFAULT&&!a->MapFlags&&!a->MiscFlags&&!a->pPrimaryDesc,DXGI_DDI_ERR_UNSUPPORTED);
++        else if(!buffer&&(BlockFormat(a->Format)||ConvertedTexelBytes(a->Format)))Require(a->ResourceDimension==D3D10DDIRESOURCE_TEXTURE2D&&a->BindFlags==D3D10_DDI_BIND_SHADER_RESOURCE&&!a->MapFlags&&(a->Usage==D3D10_DDI_USAGE_DEFAULT||a->Usage==D3D10_DDI_USAGE_IMMUTABLE)&&!a->pPrimaryDesc,DXGI_DDI_ERR_UNSUPPORTED);
++        else Require(buffer?a->MipLevels==1:(a->ResourceDimension==D3D10DDIRESOURCE_TEXTURE2D&&ColorFormat(a->Format)),DXGI_DDI_ERR_UNSUPPORTED);
++        const UINT storedFormat=!buffer&&(BlockFormat(a->Format)||ConvertedTexelBytes(a->Format))?UINT(DXGI_FORMAT_R8G8B8A8_UNORM):UINT(a->Format);
+         UINT width=a->pMipInfoList[0].TexelWidth,height=buffer?1:a->pMipInfoList[0].TexelHeight;
+         Require(width&&height&&width<=(buffer?PI5_UMD_RESOURCE_BYTES:4096)&&height<=4096);
+         for(UINT i=1;i<a->MipLevels;++i)Require(a->pMipInfoList[i].TexelWidth==std::max(width>>i,1u)&&a->pMipInfoList[i].TexelHeight==std::max(height>>i,1u),DXGI_DDI_ERR_UNSUPPORTED);
+@@ -258,7 +374,7 @@ static void APIENTRY CreateResource(D3D10DDI_HDEVICE h,const D3D10DDIARG_CREATER
+         }
+         UINT pitch=buffer?width:(width*4+63)&~63u;uint64_t layout=buffer?uint64_t(pitch):Pi5LevelChain(width,height,pitch,a->MipLevels,0,nullptr);
+         uint64_t size=(layout+4095)&~UINT64_C(4095);Require(size<=PI5_UMD_RESOURCE_BYTES,E_OUTOFMEMORY);
+-        r->info={PI5_UMD_ABI,static_cast<UINT>(size),width,height,pitch,static_cast<UINT>(a->Format),a->BindFlags,static_cast<UINT>(a->ResourceDimension)};r->info.MiscFlags=a->MiscFlags|(a->pPrimaryDesc?PI5_RESOURCE_DISPLAYABLE:0);r->info.Levels=a->MipLevels;
++        r->info={PI5_UMD_ABI,static_cast<UINT>(size),width,height,pitch,storedFormat,a->BindFlags,static_cast<UINT>(a->ResourceDimension)};if(storedFormat!=UINT(a->Format))r->apiFormat=UINT(a->Format);r->info.MiscFlags=a->MiscFlags|(a->pPrimaryDesc?PI5_RESOURCE_DISPLAYABLE:0);r->info.Levels=a->MipLevels;
+         if(a->pPrimaryDesc){r->info.RefreshNumerator=a->pPrimaryDesc->ModeDesc.RefreshRate.Numerator;r->info.RefreshDenominator=a->pPrimaryDesc->ModeDesc.RefreshRate.Denominator;}
+         if(!buffer&&!a->MapFlags&&(a->Usage==D3D10_DDI_USAGE_DEFAULT||a->Usage==D3D10_DDI_USAGE_IMMUTABLE))r->info.PrivateFlags=PI5_ALLOCATION_GPU_ONLY;
+         Require(ValidateAllocation(r->info),DXGI_DDI_ERR_UNSUPPORTED);r->runtime=runtime;
+@@ -299,17 +415,18 @@ static void APIENTRY CreateView(D3D10DDI_HDEVICE h,const D3D10DDIARG_CREATESHADE
+         }
+         Log("Pi5D3D texture view dim=%u format=%u mip=%u/%u array=%u/%u resource-format=%u\n",a->ResourceDimension,a->Format,a->Tex2D.MostDetailedMip,a->Tex2D.MipLevels,a->Tex2D.FirstArraySlice,a->Tex2D.ArraySize,r->info.Format);
+         UINT first=a->Tex2D.MostDetailedMip,levels=a->Tex2D.MipLevels==UINT_MAX&&first<r->info.Levels?r->info.Levels-first:a->Tex2D.MipLevels;
+-        Require(a->ResourceDimension==D3D10DDIRESOURCE_TEXTURE2D&&r->info.Dimension==D3D10DDIRESOURCE_TEXTURE2D&&first<r->info.Levels&&levels&&levels<=r->info.Levels-first&&!a->Tex2D.FirstArraySlice&&a->Tex2D.ArraySize==1&&ColorFormat(a->Format),DXGI_DDI_ERR_UNSUPPORTED);
+-        Require(r->info.Format==static_cast<UINT>(a->Format));view->resource=r;view->firstLevel=first;view->levels=levels;
++        const bool block=r->apiFormat&&static_cast<UINT>(a->Format)==r->apiFormat;
++        Require(a->ResourceDimension==D3D10DDIRESOURCE_TEXTURE2D&&r->info.Dimension==D3D10DDIRESOURCE_TEXTURE2D&&first<r->info.Levels&&levels&&levels<=r->info.Levels-first&&!a->Tex2D.FirstArraySlice&&a->Tex2D.ArraySize==1&&(block||ColorFormat(a->Format)),DXGI_DDI_ERR_UNSUPPORTED);
++        Require(block||r->info.Format==static_cast<UINT>(a->Format));view->resource=r;view->firstLevel=first;view->levels=levels;
+     });
+ }
+ static void APIENTRY DestroyView(D3D10DDI_HDEVICE,D3D10DDI_HSHADERRESOURCEVIEW h){static_cast<ShaderView*>(h.pDrvPrivate)->~ShaderView();}
+ template<unsigned Stage> static void APIENTRY SetViews(D3D10DDI_HDEVICE h,UINT first,UINT count,const D3D10DDI_HSHADERRESOURCEVIEW *views){Guard(Get(h),"SetShaderResources",[&]{Require(first<=128&&count<=128-first);for(UINT i=0;i<count;++i)Get(h)->textures[Stage][first+i]=static_cast<ShaderView*>(views[i].pDrvPrivate);});}
+-static void APIENTRY SetTargets(D3D10DDI_HDEVICE h,const D3D10DDI_HRENDERTARGETVIEW*targets,UINT count,UINT,D3D10DDI_HDEPTHSTENCILVIEW depth){Guard(Get(h),"SetTargets",[&]{Require(count<=1&&!depth.pDrvPrivate,DXGI_DDI_ERR_UNSUPPORTED);Get(h)->target=count?static_cast<RenderTarget*>(targets[0].pDrvPrivate):nullptr;});}
++static void APIENTRY SetTargets(D3D10DDI_HDEVICE h,const D3D10DDI_HRENDERTARGETVIEW*targets,UINT count,UINT,D3D10DDI_HDEPTHSTENCILVIEW depth){Guard(Get(h),"SetTargets",[&]{Require(count<=1,DXGI_DDI_ERR_UNSUPPORTED);Get(h)->target=count?static_cast<RenderTarget*>(targets[0].pDrvPrivate):nullptr;Get(h)->depthView=static_cast<DepthView*>(depth.pDrvPrivate);});}
+ static unsigned Channel(float x){return static_cast<unsigned>(std::max(0.0f,std::min(1.0f,x))*255.0f+0.5f);}
+ static void APIENTRY ClearTarget(D3D10DDI_HDEVICE h,D3D10DDI_HRENDERTARGETVIEW target,FLOAT color[4]){Guard(Get(h),"ClearTarget",[&]{auto t=static_cast<RenderTarget*>(target.pDrvPrivate);Require(t&&t->resource);Pi5ClearCommand c={};c.Header=Header(Pi5Clear,sizeof(c));c.Color=Channel(color[0])|(Channel(color[1])<<8)|(Channel(color[2])<<16)|(Channel(color[3])<<24);Resource*resources[]={t->resource};Get(h)->Submit(&c,sizeof(c),resources,1);});}
+-static void APIENTRY CopyResource(D3D10DDI_HDEVICE h,D3D10DDI_HRESOURCE dst,D3D10DDI_HRESOURCE src){Guard(Get(h),"CopyResource",[&]{Require(Get(dst)&&Get(src)&&Get(dst)->info.Width==Get(src)->info.Width&&Get(dst)->info.Height==Get(src)->info.Height&&Get(dst)->info.Format==Get(src)->info.Format&&Get(dst)->info.Levels==Get(src)->info.Levels);Pi5CopyCommand c={};c.Header=Header(Pi5Copy,sizeof(c));c.Source=1;Resource*resources[]={Get(dst),Get(src)};Get(h)->Submit(&c,sizeof(c),resources,2);});}
+-static void APIENTRY CopyRegion(D3D10DDI_HDEVICE h,D3D10DDI_HRESOURCE dst,UINT dstSub,UINT x,UINT y,UINT z,D3D10DDI_HRESOURCE src,UINT srcSub,const D3D10_DDI_BOX*box){Guard(Get(h),"CopyRegion",[&]{
++static void APIENTRY CopyResource(D3D10DDI_HDEVICE h,D3D10DDI_HRESOURCE dst,D3D10DDI_HRESOURCE src){Guard(Get(h),"CopyResource",[&]{if(Get(dst)&&Get(src)&&(DepthFormat(Get(dst)->info.Format)||DepthFormat(Get(src)->info.Format)))return;Require(Get(dst)&&Get(src)&&Get(dst)->info.Width==Get(src)->info.Width&&Get(dst)->info.Height==Get(src)->info.Height&&Get(dst)->info.Format==Get(src)->info.Format&&Get(dst)->info.Levels==Get(src)->info.Levels);Pi5CopyCommand c={};c.Header=Header(Pi5Copy,sizeof(c));c.Source=1;Resource*resources[]={Get(dst),Get(src)};Get(h)->Submit(&c,sizeof(c),resources,2);});}
++static void APIENTRY CopyRegion(D3D10DDI_HDEVICE h,D3D10DDI_HRESOURCE dst,UINT dstSub,UINT x,UINT y,UINT z,D3D10DDI_HRESOURCE src,UINT srcSub,const D3D10_DDI_BOX*box){Guard(Get(h),"CopyRegion",[&]{if(Get(dst)&&Get(src)&&(DepthFormat(Get(dst)->info.Format)||DepthFormat(Get(src)->info.Format)))return;
+     auto d=Get(dst),s=Get(src);Pi5Level sourceLevel={};
+     Require(d&&s&&!z&&d->allocation!=s->allocation&&d->info.Dimension==s->info.Dimension&&d->info.Format==s->info.Format&&Pi5AllocationLevel(s->info,srcSub,sourceLevel)&&dstSub<d->info.Levels);
+     D3D10_DDI_BOX b=box?*box:D3D10_DDI_BOX{0,0,0,LONG(sourceLevel.Width),LONG(sourceLevel.Height),1};Require(b.left>=0&&b.top>=0&&b.front>=0&&b.left<=b.right&&b.top<=b.bottom&&b.front<=b.back&&b.right<=LONG(sourceLevel.Width)&&b.bottom<=LONG(sourceLevel.Height));
+@@ -336,7 +453,7 @@ static void APIENTRY CreateLayout(D3D10DDI_HDEVICE h,const D3D10DDIARG_CREATEELE
+     if(a&&a->pVertexElements){Log("Pi5D3D layout elements=%u\n",a->NumElements);for(UINT i=0;i<std::min(a->NumElements,32u);++i){const auto&e=a->pVertexElements[i];Log("  slot=%u reg=%u format=%u offset=%u class=%u step=%u\n",e.InputSlot,e.InputRegister,e.Format,e.AlignedByteOffset,e.InputSlotClass,e.InstanceDataStepRate);}}
+     Require(a&&a->NumElements<=32&&(!a->NumElements||a->pVertexElements),DXGI_DDI_ERR_UNSUPPORTED);UINT registers=0;
+     for(UINT i=0;i<a->NumElements;++i){const auto&e=a->pVertexElements[i];Require(e.InputSlot<32&&e.InputRegister<32&&!(registers&(1u<<e.InputRegister))&&
+-        ((e.InputSlotClass==D3D10_DDI_INPUT_PER_VERTEX_DATA&&!e.InstanceDataStepRate)||e.InputSlotClass==D3D10_DDI_INPUT_PER_INSTANCE_DATA)&&(Components(e.Format)||e.Format==DXGI_FORMAT_R8G8B8A8_UNORM),DXGI_DDI_ERR_UNSUPPORTED);registers|=1u<<e.InputRegister;layout->elements.push_back(e);}
++        ((e.InputSlotClass==D3D10_DDI_INPUT_PER_VERTEX_DATA&&!e.InstanceDataStepRate)||e.InputSlotClass==D3D10_DDI_INPUT_PER_INSTANCE_DATA)&&(Components(e.Format)||NormalizedVertex(e.Format).components),DXGI_DDI_ERR_UNSUPPORTED);registers|=1u<<e.InputRegister;layout->elements.push_back(e);}
+     });if(FAILED(Get(h)->failure))layout->~Layout();}
+ static void APIENTRY DestroyLayout(D3D10DDI_HDEVICE,D3D10DDI_HELEMENTLAYOUT h){static_cast<Layout*>(h.pDrvPrivate)->~Layout();}
+ static void APIENTRY SetLayout(D3D10DDI_HDEVICE h,D3D10DDI_HELEMENTLAYOUT l){Get(h)->layout=static_cast<Layout*>(l.pDrvPrivate);}
+@@ -397,7 +514,7 @@ static Pi5Program AppendProgram(Device*d,const Shader&s,Resource **constants,std
+     ConstantBuffers loaded;const auto&data=snapshot?*snapshot:loaded;
+     for(const auto&u:s.uniforms)if(!snapshot&&(u.kind==UniformKind::ConstantBuffer||u.kind==UniformKind::FloatConstantBuffer)&&u.slot<14&&constants[u.slot]&&loaded[u.slot].empty()){
+         auto r=constants[u.slot];Require(r->info.Dimension==D3D10DDIRESOURCE_BUFFER&&r->info.Width<=65536);loaded[u.slot].resize(r->info.Width/4);
+-        auto mapped=d->Lock(r,D3D10_DDI_MAP_READ);memcpy(loaded[u.slot].data(),mapped,loaded[u.slot].size()*4);d->Unlock(r);
++        auto mapped=d->ReadMap(r);memcpy(loaded[u.slot].data(),mapped,loaded[u.slot].size()*4);
+     }
+     float viewport[]={d->viewport.Width*32,-d->viewport.Height*32,d->viewport.MaxDepth-d->viewport.MinDepth,d->viewport.MinDepth};
+     // Allocate the uniform range once; per-word vector insertion repeatedly
+@@ -414,33 +531,35 @@ static Pi5Program AppendProgram(Device*d,const Shader&s,Resource **constants,std
+     }
+     if(s.constantWords){Require(s.constantSlot<14&&s.constantWords<=4096&&s.constantDeclaredWords<=s.constantWords);result.ConstantOffset=static_cast<UINT>(packet.size());result.ConstantWords=s.constantWords;packet.resize(packet.size()+s.constantWords*4,0);
+         if(snapshot){const auto&table=(*snapshot)[s.constantSlot];size_t words=std::min(table.size(),size_t(s.constantDeclaredWords));if(words)memcpy(packet.data()+result.ConstantOffset,table.data(),words*4);}
+-        else if(auto r=constants[s.constantSlot]){Require(r->info.Dimension==D3D10DDIRESOURCE_BUFFER&&r->info.Width<=65536);UINT bytes=std::min(r->info.Width,s.constantDeclaredWords*4);auto mapped=d->Lock(r,D3D10_DDI_MAP_READ);memcpy(packet.data()+result.ConstantOffset,mapped,bytes);d->Unlock(r);}
++        else if(auto r=constants[s.constantSlot]){Require(r->info.Dimension==D3D10DDIRESOURCE_BUFFER&&r->info.Width<=65536);UINT bytes=std::min(r->info.Width,s.constantDeclaredWords*4);auto mapped=d->ReadMap(r);memcpy(packet.data()+result.ConstantOffset,mapped,bytes);}
+     }
+     return result;
+ }
+ static void CompileProgram(Device*d,Program*p,Resource **resources){
+-    if(p->stage==ShaderStage::Pixel){auto blend=ShaderBlendState(d);if(blend.functions!=p->blend.functions||blend.opaqueTarget!=p->blend.opaqueTarget){p->compiled=false;p->blend=blend;}}
++    if(p->stage==ShaderStage::Pixel){auto blend=ShaderBlendState(d);if(blend.functions!=p->blend.functions||blend.opaqueTarget!=p->blend.opaqueTarget){p->compiled=false;p->failed=false;p->blend=blend;}}
+     if(p->loops){
+         ConstantBuffers snapshot;
+         for(unsigned slot=0;slot<14;++slot)if(auto r=resources[slot]){
+             Require(r->info.Dimension==D3D10DDIRESOURCE_BUFFER&&r->info.Width<=65536);snapshot[slot].resize(r->info.Width/4);
+-            auto mapped=d->Lock(r,D3D10_DDI_MAP_READ);memcpy(snapshot[slot].data(),mapped,snapshot[slot].size()*4);d->Unlock(r);
++            PerfScope scope(2);auto mapped=d->ReadMap(r);memcpy(snapshot[slot].data(),mapped,snapshot[slot].size()*4);
+         }
+         auto ReadWord=[](const ConstantBuffers&data,const Uniform&word){const auto&buffer=data[word.slot];return word.value<buffer.size()?buffer[word.value]:0;};
+         // Pixel compilation tracks exactly which words fixed a branch or index.
+         // Vertex linking can use additional outputs, so retain its full snapshot key.
+-        if(p->stage==ShaderStage::Vertex&&snapshot!=p->constants)p->compiled=false;
+-        for(const auto&word:p->first.specialized)if(ReadWord(snapshot,word)!=ReadWord(p->constants,word))p->compiled=false;
++        if(p->stage==ShaderStage::Vertex&&snapshot!=p->constants){p->compiled=false;p->failed=false;}
++        for(const auto&word:p->first.specialized)if(ReadWord(snapshot,word)!=ReadWord(p->constants,word)){p->compiled=false;p->failed=false;}
+         p->constants=std::move(snapshot);
+     }
+     if(p->compiled)return;
++    if(p->failed)throw ErrorCode{DXGI_DDI_ERR_UNSUPPORTED};
+     // A linked vertex program also depends on the loop-specialization snapshot.
+     for(auto&linked:p->linked)linked.valid=false;p->nextLinked=0;
++    PerfScope compileScope(1);
+     std::string error;ShaderSignature noVaryings={};auto constants=p->loops?&p->constants:nullptr;
+     if(!CompileShaderTokens(p->tokens.data(),p->tokens.size(),p->stage,p->first,error,p->stage==ShaderStage::Vertex?&noVaryings:nullptr,constants,p->stage==ShaderStage::Pixel?&p->blend:nullptr)||
+        (p->stage==ShaderStage::Vertex&&!CompileShaderTokens(p->tokens.data(),p->tokens.size(),ShaderStage::Coordinate,p->second,error,nullptr,constants))){CaptureShader(p->tokens.data(),static_cast<UINT>(p->tokens.size()),p->stage);LogCritical("Pi5D3D active shader: %s\n",error.c_str());
+         if(p->loops)for(unsigned slot=0;slot<14;++slot)if(p->constants[slot].size()>=4)LogCritical("Pi5D3D loop constants slot=%u words=%zu first=%08x,%08x,%08x,%08x\n",slot,p->constants[slot].size(),p->constants[slot][0],p->constants[slot][1],p->constants[slot][2],p->constants[slot][3]);
+-        throw ErrorCode{DXGI_DDI_ERR_UNSUPPORTED};}
++        p->failed=!p->loops;throw ErrorCode{DXGI_DDI_ERR_UNSUPPORTED};}
+     if(p->loops)Log("Pi5D3D specialized shader code=%zu uniforms=%zu key-words=%zu\n",p->first.code.size(),p->first.uniforms.size(),p->first.specialized.size());
+     p->compiled=true;
+ }
+@@ -455,8 +574,8 @@ static std::vector<UINT> VertexOrder(Device*d,UINT count,UINT first,bool indexed
+     Require(count<=4095,DXGI_DDI_ERR_UNSUPPORTED);std::vector<UINT> indices(count),order;UINT cut=UINT32_MAX;
+     if(indexed){auto r=d->indexBuffer;Require(r&&r->info.Dimension==D3D10DDIRESOURCE_BUFFER);UINT bytes=d->indexFormat==DXGI_FORMAT_R16_UINT?2:4;
+         uint64_t start=uint64_t(d->indexOffset)+uint64_t(first)*bytes;Require(start<=r->info.Width&&uint64_t(count)*bytes<=r->info.Width-start);
+-        auto data=static_cast<const BYTE*>(d->Lock(r,D3D10_DDI_MAP_READ))+start;
+-        for(UINT i=0;i<count;++i){if(bytes==2){uint16_t value;memcpy(&value,data+size_t(i)*2,2);indices[i]=value;}else memcpy(&indices[i],data+size_t(i)*4,4);}d->Unlock(r);cut=bytes==2?0xffffu:UINT32_MAX;
++        auto data=d->ReadRange(r,start,start+uint64_t(count)*bytes)+start;
++        for(UINT i=0;i<count;++i){if(bytes==2){uint16_t value;memcpy(&value,data+size_t(i)*2,2);indices[i]=value;}else memcpy(&indices[i],data+size_t(i)*4,4);}cut=bytes==2?0xffffu:UINT32_MAX;
+     }else{Require(uint64_t(first)+count<=UINT64_C(0x100000000));for(UINT i=0;i<count;++i)indices[i]=first+i;}
+     auto&previous=state.previous;auto&seen=state.seen;
+     for(UINT i=0;i<(strip?count:count/3*3);++i){UINT raw=indices[i];if(strip&&indexed&&raw==cut){seen=0;continue;}
+@@ -485,14 +604,16 @@ static UINT GatherVertices(Device*d,const std::vector<UINT>&order,UINT instances
+         for(const auto&e:d->layout->elements)if(e.InputRegister==reg)element=&e;Require(element,DXGI_DDI_ERR_UNSUPPORTED);
+         const auto&binding=d->vertices[element->InputSlot];auto r=binding.resource;Require(r&&r->info.Dimension==D3D10DDIRESOURCE_BUFFER&&binding.stride<=4096);
+         uint32_t integerKind=IntegerBufferKind(element->Format);
+-        bool normalized=element->Format==DXGI_FORMAT_R8G8B8A8_UNORM,half=element->Format==DXGI_FORMAT_R16G16_FLOAT;
++        const VertexNorm norm=NormalizedVertex(element->Format);
++        bool normalized=norm.components&&!norm.half,half=element->Format==DXGI_FORMAT_R16G16_FLOAT||norm.half;
+         bool integer=integerKind!=0,perInstance=element->InputSlotClass==D3D10_DDI_INPUT_PER_INSTANCE_DATA;
+-        UINT components=normalized?4:Components(element->Format),componentBytes=integer?Pi5BufferComponentBytes(integerKind):half?2:normalized?1:4;
++        UINT components=norm.components?norm.components:Components(element->Format),componentBytes=integer?Pi5BufferComponentBytes(integerKind):half?2:normalized?norm.bytes:4;
+         UINT elementBytes=components*componentBytes;bool signedInteger=Pi5BufferSigned(integerKind);
+         uint64_t offset=uint64_t(binding.offset)+element->AlignedByteOffset;
+         uint64_t last=perInstance?uint64_t(firstInstance)+(element->InstanceDataStepRate?(uint64_t(instanceBase)+instances-1)/element->InstanceDataStepRate:0):*std::max_element(order.begin(),order.end());
+         Require(components&&offset<=r->info.Width&&last*binding.stride+elementBytes<=r->info.Width-offset);
+-        auto mapped=static_cast<const BYTE*>(d->Lock(r,D3D10_DDI_MAP_READ));
++        uint64_t firstRecord=perInstance?uint64_t(firstInstance)+(element->InstanceDataStepRate?uint64_t(instanceBase)/element->InstanceDataStepRate:0):*std::min_element(order.begin(),order.end());
++        auto mapped=d->ReadRange(r,offset+firstRecord*binding.stride,offset+last*binding.stride+elementBytes);
+         for(UINT instance=0;instance<instances;++instance){
+           uint64_t instanceRecord=uint64_t(firstInstance)+(element->InstanceDataStepRate?(uint64_t(instanceBase)+instance)/element->InstanceDataStepRate:0);
+           auto output=packed+size_t(instance)*orderCount*scalars;
+@@ -500,19 +621,22 @@ static UINT GatherVertices(Device*d,const std::vector<UINT>&order,UINT instances
+             uint64_t record=perInstance?instanceRecord:orderData[vertex];
+             auto source=mapped+offset+record*binding.stride;UINT lane=field;
+             for(UINT component=0;component<4;++component)if(masks[reg]&(1u<<component)){if(!(ordinary&(1u<<component))){++lane;continue;}UINT value=component==3?(integer?1:0x3f800000):0;
+-                if(component<components){if(normalized){float converted=float(source[component])/255.0f;memcpy(&value,&converted,4);}else if(integer){value=0;memcpy(&value,source+component*componentBytes,componentBytes);if(signedInteger&&componentBytes<4){UINT sign=1u<<(componentBytes*8-1);value=(value^sign)-sign;}}else if(half){uint16_t v;memcpy(&v,source+component*2,2);value=Float16Bits(v);}else memcpy(&value,source+component*4,4);}
++                if(component<components){if(normalized){UINT c=norm.swapRB&&component!=3?2-component:component;float converted;
++                    if(norm.bytes==1)converted=norm.isSigned?std::max(-1.0f,float(int8_t(source[c]))/127.0f):float(source[c])/255.0f;
++                    else{uint16_t raw;memcpy(&raw,source+c*2,2);converted=norm.isSigned?std::max(-1.0f,float(int16_t(raw))/32767.0f):float(raw)/65535.0f;}
++                    memcpy(&value,&converted,4);}else if(integer){value=0;memcpy(&value,source+component*componentBytes,componentBytes);if(signedInteger&&componentBytes<4){UINT sign=1u<<(componentBytes*8-1);value=(value^sign)-sign;}}else if(half){uint16_t v;memcpy(&v,source+component*2,2);value=Float16Bits(v);}else memcpy(&value,source+component*4,4);}
+                 output[size_t(vertex)*scalars+lane++]=value;
+             }
+           }
+-        }d->Unlock(r);field+=fields;
++        }field+=fields;
+     }
+     return scalars;
+ }
+ static void DrawVertices(Device*d,const std::vector<UINT>&order,UINT instances,UINT firstInstance,UINT instanceBase,UINT vertexIdBias){
+     Require(!order.empty()&&uint64_t(order.size())*instances<=4095);UINT outputCount=static_cast<UINT>(order.size())*instances;
+     Pi5DrawCommand c={};c.Header=Header(Pi5Draw,0);c.Vertices=1;c.VertexCount=outputCount;
+-    if(!Pipeline(d,c.Pipeline))return;
+-    CompileProgram(d,d->vs,d->constants[0]);CompileProgram(d,d->ps,d->constants[1]);c.VertexComponents=GatherVertices(d,order,instances,firstInstance,instanceBase,vertexIdBias);c.VertexStride=c.VertexComponents*4;
++    {PerfScope pipelineScope(12);if(!Pipeline(d,c.Pipeline))return;}
++    CompileProgram(d,d->vs,d->constants[0]);CompileProgram(d,d->ps,d->constants[1]);{PerfScope gatherScope(9);c.VertexComponents=GatherVertices(d,order,instances,firstInstance,instanceBase,vertexIdBias);}c.VertexStride=c.VertexComponents*4;
+     // Retain four linked variants per vertex shader so alternating pixel inputs
+     // do not repeatedly compile the same vertex program. Ordinary constants are
+     // still read by AppendProgram on every draw; only code and uniform metadata
+@@ -522,6 +646,7 @@ static void DrawVertices(Device*d,const std::vector<UINT>&order,UINT instances,U
+     if(!linkedProgram){
+         auto&entry=d->vs->linked[d->vs->nextLinked];d->vs->nextLinked=(d->vs->nextLinked+1)%unsigned(d->vs->linked.size());
+         entry.valid=false;std::string error;Shader linked;
++        PerfScope linkScope(8);
+         if(!CompileShaderTokens(d->vs->tokens.data(),d->vs->tokens.size(),ShaderStage::Vertex,linked,error,&d->ps->first.inputs,d->vs->loops?&d->vs->constants:nullptr)){LogCritical("Pi5D3D linked shader: %s\n",error.c_str());throw ErrorCode{DXGI_DDI_ERR_UNSUPPORTED};}
+         entry.shader=std::move(linked);entry.inputs=d->ps->first.inputs;entry.valid=true;linkedProgram=&entry;
+         Log("Pi5D3D linked vertex code=%zu uniforms=%zu\n",entry.shader.code.size(),entry.shader.uniforms.size());
+@@ -568,22 +693,24 @@ static void DrawVertices(Device*d,const std::vector<UINT>&order,UINT instances,U
+     size_t packetBytes=sizeof(c);
+     for(const Shader*s:shaderPrograms)packetBytes=((packetBytes+7)&~size_t(7))+s->code.size()*8+s->uniforms.size()*4+size_t(s->constantWords)*4;
+     Require(packetBytes<=PI5_UMD_COMMAND_BYTES);std::vector<BYTE> packet;packet.reserve(packetBytes);packet.resize(sizeof(c));
+-    c.Coordinate=AppendProgram(d,d->vs->second,d->constants[0],packet,sizes,vertexConstants,bindingMaps[0]);c.Vertex=AppendProgram(d,linkedVertex,d->constants[0],packet,sizes,vertexConstants,bindingMaps[1]);c.Pixel=AppendProgram(d,d->ps->first,d->constants[1],packet,sizes,pixelConstants,bindingMaps[2]);
++    {PerfScope appendScope(11);c.Coordinate=AppendProgram(d,d->vs->second,d->constants[0],packet,sizes,vertexConstants,bindingMaps[0]);c.Vertex=AppendProgram(d,linkedVertex,d->constants[0],packet,sizes,vertexConstants,bindingMaps[1]);c.Pixel=AppendProgram(d,d->ps->first,d->constants[1],packet,sizes,pixelConstants,bindingMaps[2]);}
+     uint32_t bounds[4];
+     if(DrawBounds(d->vs->second.code.data(),c.Coordinate.CodeCount,reinterpret_cast<const uint32_t*>(packet.data()+c.Coordinate.UniformOffset),c.Coordinate.UniformCount,
+                   reinterpret_cast<const uint32_t*>(d->gatheredVertices.data()),c.VertexCount,c.VertexComponents,c.Viewport,resources[0]->info.Width,resources[0]->info.Height,bounds)){
+         if(c.Pipeline.Flags&8)for(unsigned axis=0;axis<2;++axis){bounds[axis]=std::max(bounds[axis],c.Pipeline.Scissor[axis]);bounds[axis+2]=std::min(bounds[axis+2],c.Pipeline.Scissor[axis+2]);}
+         if(bounds[0]<bounds[2]&&bounds[1]<bounds[3]){c.Pipeline.Flags|=8;memcpy(c.Pipeline.Scissor,bounds,sizeof(bounds));}
+     }
+-    if(DrawCoverage(d->vs->second.code.data(),c.Coordinate.CodeCount,reinterpret_cast<const uint32_t*>(packet.data()+c.Coordinate.UniformOffset),c.Coordinate.UniformCount,
+-                    reinterpret_cast<const uint32_t*>(d->gatheredVertices.data()),c.VertexCount,c.VertexComponents,c.Viewport,resources[0]->info.Width,resources[0]->info.Height,c.Pipeline,bounds)){
++    bool covered;{PerfScope scope(5);covered=DrawCoverage(d->vs->second.code.data(),c.Coordinate.CodeCount,reinterpret_cast<const uint32_t*>(packet.data()+c.Coordinate.UniformOffset),c.Coordinate.UniformCount,
++                    reinterpret_cast<const uint32_t*>(d->gatheredVertices.data()),c.VertexCount,c.VertexComponents,c.Viewport,resources[0]->info.Width,resources[0]->info.Height,c.Pipeline,bounds);}
++    if(covered){
+         c.Pipeline.Flags|=PI5_PIPELINE_COVERAGE;memcpy(c.Pipeline.Coverage,bounds,sizeof(bounds));
+     }
+     Require(packet.size()<=PI5_UMD_COMMAND_BYTES);c.Header.Bytes=static_cast<UINT>(packet.size());memcpy(packet.data(),&c,sizeof(c));
+     // Run the kernel's structural validation first: a packet the kernel would
+     // reject must become a skipped draw here, not a failed DMA submission.
+     Pi5AllocationInfo infos[PI5_MAX_ALLOCATIONS]={};for(UINT i=0;i<resourceCount;++i)infos[i]=resources[i]->info;
+-    if(!ValidateCommand(packet.data(),c.Header.Bytes,infos,resourceCount)){
++    bool validPacket;{PerfScope scope(4);validPacket=ValidateCommand(packet.data(),c.Header.Bytes,infos,resourceCount);}
++    if(!validPacket){
+ #ifdef _DEBUG
+         LogCritical("Pi5D3D invalid draw bytes=%u allocations=%u vertices=%u stride=%u components=%u varyings=%u noperspective=%x flat=%x bindings=%u viewport=%g,%g,%g,%g,%g,%g\n",
+             c.Header.Bytes,resourceCount,c.VertexCount,c.VertexStride,c.VertexComponents,c.VaryingScalars,c.NonPerspectiveMask,c.FlatMask,c.BindingCount,c.Viewport[0],c.Viewport[1],c.Viewport[2],c.Viewport[3],c.Viewport[4],c.Viewport[5]);
+@@ -596,9 +723,35 @@ static void DrawVertices(Device*d,const std::vector<UINT>&order,UINT instances,U
+ #endif
+         throw ErrorCode{DXGI_DDI_ERR_UNSUPPORTED};
+     }
+-    d->Submit(packet.data(),c.Header.Bytes,resources,resourceCount);
++    d->ReleaseReadMaps();
++    PerfScope submitScope(13);d->Submit(packet.data(),c.Header.Bytes,resources,resourceCount);
++}
++static SIZE_T APIENTRY DepthViewSize(D3D10DDI_HDEVICE,const D3D10DDIARG_CREATEDEPTHSTENCILVIEW*){return sizeof(DepthView);}
++static void APIENTRY CreateDepthView(D3D10DDI_HDEVICE h,const D3D10DDIARG_CREATEDEPTHSTENCILVIEW*a,D3D10DDI_HDEPTHSTENCILVIEW view,D3D10DDI_HRTDEPTHSTENCILVIEW){
++    auto v=new(view.pDrvPrivate)DepthView;Guard(Get(h),"CreateDepthStencilView",[&]{auto r=Get(a->hDrvResource);
++        Require(r&&a->ResourceDimension==D3D10DDIRESOURCE_TEXTURE2D&&DepthFormat(r->info.Format)&&static_cast<UINT>(a->Format)==r->info.Format&&!a->Tex2D.MipSlice&&!a->Tex2D.FirstArraySlice&&a->Tex2D.ArraySize==1,DXGI_DDI_ERR_UNSUPPORTED);v->resource=r;});}
++static void APIENTRY DestroyDepthView(D3D10DDI_HDEVICE h,D3D10DDI_HDEPTHSTENCILVIEW view){auto v=static_cast<DepthView*>(view.pDrvPrivate);if(Get(h)->depthView==v)Get(h)->depthView=nullptr;v->~DepthView();}
++// The buffer has no GPU-visible contents: clearing it is a no-op.
++static void APIENTRY ClearDepthView(D3D10DDI_HDEVICE,D3D10DDI_HDEPTHSTENCILVIEW,UINT,FLOAT,UINT8){}
++// A draw is rendered only when its result cannot depend on depth or stencil
++// contents: no depth-stencil view bound, or depth test off/ALWAYS and stencil
++// test off/ALWAYS on both faces. (Their writes are dropped; any later draw that
++// would read them fails this test itself and is skipped.) The D3D default state
++// has DepthEnable=TRUE with LESS.
++static bool DepthIndependent(const Device*d){
++    if(!d->depthView)return true;
++    const auto*s=d->depth;if(!s)return false;
++    bool depth=s->DepthEnable&&s->DepthFunc!=D3D10_DDI_COMPARISON_ALWAYS;
++    bool stencil=s->StencilEnable&&(s->FrontFace.StencilFunc!=D3D10_DDI_COMPARISON_ALWAYS||s->BackFace.StencilFunc!=D3D10_DDI_COMPARISON_ALWAYS);
++    return !depth&&!stencil;
+ }
+ static void DrawBody(D3D10DDI_HDEVICE h,UINT count,UINT first,bool indexed,INT base,UINT instances,UINT firstInstance){auto d=Get(h);
++    struct ReadMapRelease{Device*d;~ReadMapRelease(){try{d->ReleaseReadMaps();}catch(...){}}} release{d};
++    if(!DepthIndependent(d)){
++        if(d->depth)Log("Pi5D3D depth-dependent draw: depth=%u func=%u write=%u stencil=%u front=%u back=%u\n",d->depth->DepthEnable,d->depth->DepthFunc,d->depth->DepthWriteMask,d->depth->StencilEnable,d->depth->FrontFace.StencilFunc,d->depth->BackFace.StencilFunc);
++        else Log("Pi5D3D depth-dependent draw: default depth state\n");
++        throw ErrorCode{DXGI_DDI_ERR_UNSUPPORTED};
++    }
+     Log("Pi5D3D Draw count=%u first=%u topology=%u target=%p layout=%p viewport=%g,%g,%g,%g mask=%x\n",count,first,d->topology,d->target,d->layout,d->viewport.TopLeftX,d->viewport.TopLeftY,d->viewport.Width,d->viewport.Height,d->sampleMask);
+     bool strip=d->topology==D3D10_DDI_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;Require(d->vs&&d->ps&&d->target&&d->target->resource&&(strip||d->topology==D3D10_DDI_PRIMITIVE_TOPOLOGY_TRIANGLELIST),DXGI_DDI_ERR_UNSUPPORTED);
+     if(count<3||!instances||!d->viewport.Width||!d->viewport.Height)return;
+@@ -608,7 +761,7 @@ static void DrawBody(D3D10DDI_HDEVICE h,UINT count,UINT first,bool indexed,INT b
+     // system IDs, instance divisors, or strip restart/provoking-vertex state.
+     UINT block=strip?1365u:4095u,vertexIdBias=indexed?UINT(base):first;
+     if(count<=block){
+-        VertexOrderState state;auto order=VertexOrder(d,count,first,indexed,base,strip,state);if(order.empty())return;
++        VertexOrderState state;std::vector<UINT> order;{PerfScope orderScope(10);order=VertexOrder(d,count,first,indexed,base,strip,state);}if(order.empty())return;
+         UINT perBatch=4095u/static_cast<UINT>(order.size());
+         for(UINT instance=0;instance<instances;){UINT batch=std::min(perBatch,instances-instance);
+             DrawVertices(d,order,batch,firstInstance,instance,vertexIdBias);instance+=batch;}
+@@ -631,12 +784,24 @@ static void SkipDraw(Device*d){
+     ++d->skippedDraws;++d->skippedPending;
+     bool fresh=true;for(auto seen:d->skippedHashes)if(seen==hash){fresh=false;break;}
+     if(fresh)for(auto&seen:d->skippedHashes)if(!seen){seen=hash;break;}
+-    if((!fresh&&d->skippedPending<256)||!d->kernel.pfnEscapeCb)return;
+-    Pi5SkipReport report={PI5_SKIP_REPORT_MAGIC,1,d->skippedPending,hash};
+-    D3DDDICB_ESCAPE e={};e.pPrivateDriverData=&report;e.PrivateDriverDataSize=sizeof(report);
+-    if(SUCCEEDED(d->kernel.pfnEscapeCb(d->runtime.handle,&e)))d->skippedPending=0;
++    // Not reported to the kernel driver: device-callback escapes from a draw
++    // crash the D3D11 runtime (see ReportPerf). Logged in debug builds.
++    if(fresh)LogCritical("Pi5D3D skipped shader hash=%08x (draws skipped so far %u)\n",hash,d->skippedDraws);
++}
++static void ReportPerf(Device*d){
++    LARGE_INTEGER now,f;QueryPerformanceCounter(&now);QueryPerformanceFrequency(&f);if(perfLastReport&&now.QuadPart-perfLastReport<f.QuadPart)return;
++    perfLastReport=now.QuadPart;perf.Frequency=uint64_t(f.QuadPart);perf.Pid=GetCurrentProcessId();
++    // Device-callback escapes from inside a draw crashed the D3D11 runtime
++    // (explorer/SearchHost access violations in d3d11.dll on 0.1.0.1170), so
++    // the profile is only written to the debug log.
++    (void)d;
++    double ms=1000.0/double(f.QuadPart);char line[600];int n=0;
++    static const char*names[14]={"draws","compiles","cbsnap","locks","validate","coverage","flushes","render","link","gather","order","append","pipeline","submit"};
++    for(int k=0;k<14;++k)n+=_snprintf_s(line+n,sizeof(line)-n,_TRUNCATE,"%s=%llu/%.0fms ",names[k],perfCounts[k],perfTicks[k]*ms);
++    LogCritical("Pi5D3D perf %s skipped=%u\n",line,d->skippedDraws);
+ }
+ static void DrawCommon(D3D10DDI_HDEVICE h,UINT count,UINT first,bool indexed,INT base,UINT instances,UINT firstInstance){Guard(Get(h),"Draw",[&]{
++    PerfScope drawScope(0);ReportPerf(Get(h));
+     try{DrawBody(h,count,first,indexed,base,instances,firstInstance);}
+     catch(const ErrorCode&e){
+ #ifdef _DEBUG
+@@ -696,7 +861,7 @@ static void APIENTRY SetRaster(D3D10DDI_HDEVICE h,D3D10DDI_HRASTERIZERSTATE stat
+ template<unsigned Stage> static void APIENTRY SetSamplers(D3D10DDI_HDEVICE h,UINT first,UINT count,const D3D10DDI_HSAMPLER *samplers){Guard(Get(h),"SetSamplers",[&]{Require(first<=16&&count<=16-first);for(UINT i=0;i<count;++i)Get(h)->samplers[Stage][first+i]=static_cast<const D3D10_DDI_SAMPLER_DESC*>(samplers[i].pDrvPrivate);});}
+ static void APIENTRY CounterInfo(D3D10DDI_HDEVICE,D3D10DDI_COUNTER_INFO *info){*info={};}
+ static void APIENTRY DestroyDevice(D3D10DDI_HDEVICE h){auto d=Get(h);Guard(d,"DestroyDevice flush",[&]{d->FlushBatch();});for(auto r:{&d->vertexScratch,&d->uploadScratch})if(r->allocation){D3DDDICB_DEALLOCATE a={};a.NumAllocations=1;a.HandleList=&r->allocation;HRESULT hr=d->kernel.pfnDeallocateCb(d->runtime.handle,&a);if(FAILED(hr))d->Error(hr,"Destroy scratch allocation");}if(d->context.hContext){D3DDDICB_DESTROYCONTEXT a={};a.hContext=d->context.hContext;HRESULT hr=d->kernel.pfnDestroyContextCb(d->runtime.handle,&a);if(FAILED(hr))d->Error(hr,"DestroyContext");}FlushLog();d->~Device();}
+-static void APIENTRY CheckFormat(D3D10DDI_HDEVICE,DXGI_FORMAT format,UINT*out){*out=ColorFormat(format)?(D3D10_DDI_FORMAT_SUPPORT_RENDERTARGET|D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE|D3D10_DDI_FORMAT_SUPPORT_BLENDABLE):0;}
++static void APIENTRY CheckFormat(D3D10DDI_HDEVICE,DXGI_FORMAT format,UINT*out){*out=ColorFormat(format)?(D3D10_DDI_FORMAT_SUPPORT_RENDERTARGET|D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE|D3D10_DDI_FORMAT_SUPPORT_BLENDABLE):BlockFormat(format)||ConvertedTexelBytes(format)?UINT(D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE):0;}
+ static void APIENTRY Multisample(D3D10DDI_HDEVICE,DXGI_FORMAT format,UINT count,UINT*out){*out=ColorFormat(format)&&count==1?1:0;}
+ template<class Function,unsigned Id> struct Unsupported;
+ template<class R,class...A,unsigned Id> struct Unsupported<R(APIENTRY*)(D3D10DDI_HDEVICE,A...),Id>{static R APIENTRY Call(D3D10DDI_HDEVICE h,A...){char name[64];sprintf_s(name,"unsupported DDI %u",Id);Get(h)->Error(DXGI_DDI_ERR_UNSUPPORTED,name);if constexpr(!std::is_void_v<R>)return R{};}};
+@@ -710,6 +875,7 @@ void SetDeviceFunctions(D3D10DDI_DEVICEFUNCS*f){
+     f->pfnResourceUnmap=f->pfnStagingResourceUnmap=f->pfnDynamicIABufferUnmap=f->pfnDynamicConstantBufferUnmap=f->pfnDynamicResourceUnmap=Unmap;
+     f->pfnResourceUpdateSubresourceUP=f->pfnDefaultConstantBufferUpdateSubresourceUP=UpdateResource;
+     f->pfnCalcPrivateRenderTargetViewSize=TargetSize;f->pfnCreateRenderTargetView=CreateTarget;f->pfnDestroyRenderTargetView=DestroyTarget;f->pfnSetRenderTargets=SetTargets;f->pfnClearRenderTargetView=ClearTarget;
++    f->pfnCalcPrivateDepthStencilViewSize=DepthViewSize;f->pfnCreateDepthStencilView=CreateDepthView;f->pfnDestroyDepthStencilView=DestroyDepthView;f->pfnClearDepthStencilView=ClearDepthView;
+     f->pfnCalcPrivateShaderResourceViewSize=ViewSize;f->pfnCreateShaderResourceView=CreateView;f->pfnDestroyShaderResourceView=DestroyView;f->pfnVsSetShaderResources=SetViews<0>;f->pfnPsSetShaderResources=SetViews<1>;f->pfnGsSetShaderResources=SetViews<2>;
+     f->pfnCalcPrivateShaderSize=ShaderSize;f->pfnCreateVertexShader=CreateShader<ShaderStage::Vertex>;f->pfnCreatePixelShader=CreateShader<ShaderStage::Pixel>;f->pfnDestroyShader=DestroyShader;f->pfnVsSetShader=SetVs;f->pfnPsSetShader=SetPs;
+     f->pfnVsSetConstantBuffers=SetConstants<0>;f->pfnPsSetConstantBuffers=SetConstants<1>;
+diff --git a/pi5-graphics/native/umd.h b/pi5-graphics/native/umd.h
+index 6c85658..423697a 100644
+--- a/pi5-graphics/native/umd.h
++++ b/pi5-graphics/native/umd.h
+@@ -17,6 +17,9 @@ struct Resource {
+     void *mapped = nullptr;
+     UINT mappedLevels = 0;
+     bool primary = false;
++    // Block-compressed formats (BC1/2/3) are stored decoded as R8G8B8A8_UNORM;
++    // apiFormat keeps the format the application created (0 = same as info.Format).
++    UINT apiFormat = 0;
+ };
+ struct LinkedProgram {
+     Shader shader;
+@@ -32,8 +35,12 @@ struct Program {
+     unsigned nextLinked=0;
+     ShaderStage stage=ShaderStage::Pixel;
+     bool compiled=false,loops=false;
++    // The last compilation for the current key failed: skip the draw without
++    // recompiling (a failing shader used to be recompiled on every draw).
++    bool failed=false;
+ };
+ struct RenderTarget {Resource *resource=nullptr;};
++struct DepthView {Resource *resource=nullptr;};
+ struct ShaderView {Resource *resource=nullptr;UINT firstElement=0,elements=0,components=0,elementBytes=0,firstLevel=0,levels=1;DXGI_FORMAT format=DXGI_FORMAT_UNKNOWN;};
+ struct EventQuery {Resource marker;UINT serial=0;bool issued=false,ready=false;};
+ struct Layout {std::vector<D3D10DDIARG_INPUT_ELEMENT_DESC> elements;};
+@@ -66,6 +73,7 @@ struct Device {
+     void FlushReference(Resource *resource,bool write);
+ 
+     RenderTarget *target=nullptr;
++    DepthView *depthView=nullptr;
+     Layout *layout=nullptr;
+     D3D10_DDI_VIEWPORT viewport={};
+     const D3D10_DDI_BLEND_DESC *blend=nullptr;
+@@ -80,6 +88,18 @@ struct Device {
+     void Error(HRESULT hr,const char *where);
+     void Submit(const void *data,UINT bytes,Resource **resources,UINT count);
+     void *Lock(Resource *r,D3D10_DDI_MAP mode,UINT flags=0);
++    // Read mappings shared by every buffer read of one draw (vertex, index and
++    // constant buffers): each kernel lock costs ~40 us, and a draw used to lock
++    // the same buffer once per vertex element and per program.
++    std::vector<std::pair<Resource*,const BYTE*>> readMaps;
++    const BYTE *ReadMap(Resource *r);
++    // Buffer allocations are write-combined: every CPU read of one is an
++    // uncached bus transaction. Vertex and index reads go through one bulk
++    // memcpy per buffer and draw into cached memory instead.
++    struct ReadCopy {Resource *resource;uint64_t base,size;std::vector<BYTE> bytes;};
++    std::vector<ReadCopy> readCopies;
++    const BYTE *ReadRange(Resource *r,uint64_t begin,uint64_t end);
++    void ReleaseReadMaps();
+     void Unlock(Resource *r);
+ };
+ inline Device *Get(D3D10DDI_HDEVICE h){return static_cast<Device*>(h.pDrvPrivate);}
+diff --git a/pi5-graphics/native/validate.cpp b/pi5-graphics/native/validate.cpp
+index 8457d08..05d1599 100644
+--- a/pi5-graphics/native/validate.cpp
++++ b/pi5-graphics/native/validate.cpp
+@@ -246,12 +246,16 @@ ProgramRules DrawProgramRules(const Pi5DrawCommand &c,unsigned i){
+     for(uint32_t b=0;b<PI5_BINDINGS&&b<c.BindingCount;++b)rules.bindingKinds[b]=c.Bindings[b].Kind;
+     return rules;
+ }
++// D32_FLOAT, D24_UNORM_S8_UINT, D16_UNORM: depth-stencil buffers the UMD keeps
++// as inert allocations (never sampled, rendered to or copied by the GPU).
++bool DepthFormat(uint32_t format){return format==40||format==45||format==55;}
+ bool ValidateAllocation(const Pi5AllocationInfo &r){
+     if((r.RefreshNumerator||r.RefreshDenominator)&&(!(r.MiscFlags&PI5_RESOURCE_DISPLAYABLE)||!r.RefreshDenominator))return false;
+     if((r.MiscFlags&~(0x10au|PI5_RESOURCE_DISPLAYABLE))||(r.MiscFlags&&r.Dimension!=3)||r.Reserved||(r.PrivateFlags&~PI5_ALLOCATION_GPU_ONLY)||(r.PrivateFlags&&r.Dimension!=3))return false;
+     if((r.MiscFlags&PI5_RESOURCE_DISPLAYABLE)&&(!(r.BindFlags&0x80u)||(r.Format!=87&&r.Format!=88)||r.Levels!=1))return false;
+     if(r.Version!=PI5_UMD_ABI||!r.Bytes||r.Bytes>PI5_UMD_RESOURCE_BYTES||(r.Bytes&4095)||!r.Width||!r.Height||!r.Pitch||uint64_t(r.Height)*r.Pitch>r.Bytes)return false;
+     if(r.Dimension==1)return r.Format==0&&r.Height==1&&r.Pitch==r.Width&&r.Levels==1;
++    if(r.Dimension==3&&DepthFormat(r.Format))return r.BindFlags==0x40u&&r.Levels==1&&!r.MiscFlags&&r.Width<=4096&&r.Height<=4096&&r.Pitch>=r.Width*4&&r.Pitch<=16384&&!(r.Pitch&63);
+     if(r.Dimension!=3||!ColorFormat(r.Format)||r.Width>4096||r.Height>4096||r.Pitch<r.Width*4||r.Pitch>16384||(r.Pitch&63))return false;
+     uint32_t largest=r.Width>r.Height?r.Width:r.Height,levels=1;while(largest>>levels)++levels;
+     return r.Levels>=1&&r.Levels<=levels&&Pi5LevelChain(r.Width,r.Height,r.Pitch,r.Levels,0,nullptr)<=r.Bytes;
+diff --git a/pi5-graphics/native/validate.h b/pi5-graphics/native/validate.h
+index fbbe607..7668be2 100644
+--- a/pi5-graphics/native/validate.h
++++ b/pi5-graphics/native/validate.h
+@@ -35,6 +35,7 @@ struct ProgramValidationCache {
+ };
+ // Rules for program 0 (coordinate), 1 (vertex) or 2 (pixel) of a structurally checked draw.
+ ProgramRules DrawProgramRules(const Pi5DrawCommand &draw,unsigned program);
++bool DepthFormat(uint32_t format);
+ bool ValidateAllocation(const Pi5AllocationInfo &allocation);
+ bool ValidateCommand(const void *data,uint32_t bytes,const Pi5AllocationInfo *allocations,
+                      uint32_t count,ProgramValidationCache *cache=nullptr);
+diff --git a/pi5-graphics/pi5graphics.inf b/pi5-graphics/pi5graphics.inf
+index 8b2013a..13b01ca 100644
+--- a/pi5-graphics/pi5graphics.inf
++++ b/pi5-graphics/pi5graphics.inf
+@@ -3,7 +3,7 @@ Signature="$WINDOWS NT$"
+ Class=Display
+ ClassGuid={4d36e968-e325-11ce-bfc1-08002be10318}
+ Provider=%Provider%
+-DriverVer=12/01/2026,0.1.0.1166
++DriverVer=12/01/2026,0.1.0.1175
+ CatalogFile=pi5graphics.cat
+ PnpLockdown=1
+ [Manufacturer]
+-- 
+2.54.0 (Apple Git-157)
+

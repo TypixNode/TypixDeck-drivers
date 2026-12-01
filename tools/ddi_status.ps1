@@ -3,6 +3,9 @@
 # how often dxgkrnl called each DDI, the last SetVidPnSourceAddress, and the
 # V3D job fences. Works from session 0 (SSH) by enumerating WDDM adapters.
 # Read only.
+# Note (0.1.0.1171+): SkippedDraws/SkippedShaders stay 0 - the UMD no longer
+# reports skips through an escape (that crashed the D3D11 runtime); skips are
+# logged by the debug UMD in C:\ProgramData\Pi5GraphicsDiagnostics\umd-<pid>.txt.
 $ErrorActionPreference = 'Stop'
 Add-Type -TypeDefinition @'
 using System;

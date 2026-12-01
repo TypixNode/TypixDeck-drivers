@@ -102,3 +102,39 @@ arm #2 證據（遠端）：
 - 期間沒有 TDR、device removed、DWM 崩潰；DDI 計數 Fault 0、SkippedDraws 0。
 
 API 支援總表見 [API_SUPPORT.md](API_SUPPORT.md)（圖表版 [api_support.html](api_support.html)）。
+
+## 第五輪（同日）：XAML 崩潰與 Direct2D 熱點（0.1.0.1167–0.1.0.1175，接充電器）
+
+**影響範圍（V3D armed）**：設定（全新程序）、開始功能表、Wi‑Fi 快速設定都能開，三者都載入了 Pi5D3D.dll（XAML 本身沒問題）。崩潰的是特定 App 用到的資源類型。
+
+**根因（debug UMD 逐程序記錄；先把記錄目錄開放給 AppContainer 寫入）**，依序出現：
+1. `CreateResource failed: 887b0002`：`format=45`（D24_UNORM_S8_UINT）、bind=DEPTH_STENCIL → runtime 移除 device（ETW：Direct3D11 1820「UMD reported error while device is removed」0x887A0020）→ App 崩潰。
+2. 修 1 之後：`format=77`（BC3_UNORM 材質）。
+3. 修 2 之後：`format=11`（R16G16B16A16_UNORM 材質）。
+4. 修 3 之後：`CreateLayout failed`（頂點格式不在支援清單）。
+
+**修正（patch 0011）**：深度模板緩衝建成惰性配置（GPU 不讀寫），DSV／清除可用；任何結果可能依賴深度或模板內容的 draw 一律跳過（不畫錯）。BC1/2/3 在上傳時由 CPU 解成 RGBA8；R16G16B16A16、R10G10B10A2、R8G8、R8、A8、B5G6R5、B5G5R5A1、B4G4R4A4 的 UNORM 取樣材質轉成每通道 8 bit（精度降低）。新增 B8G8R8A8、SNORM、16 bit 正規化與 half4 頂點格式。失敗的 shader 不再每次 draw 都重編（Solitaire 曾重編約 4400 次、9.8 秒）。
+
+**中途事故**：0.1.0.1170 加了「draw 內經 escape 回報統計」，結果 explorer／SearchHost 在 d3d11.dll 存取違規、DWM 不斷重啟（CreateDevice 每秒 2 次）。立刻 disarm；0.1.0.1171 移除 draw 內 escape 後恢復正常。
+
+**Direct2D 熱點（debug UMD 的 CPU 剖析，20 秒、2000 個抗鋸齒圓＋100 段文字）**：
+
+| 版本 | fps | draw 總時間 | 頂點收集 | kernel lock | 其他 |
+|---|---|---|---|---|---|
+| 0.1.0.1173 | 1.80 | 17.4 s | **12.0 s**（13295 次） | 0.28 s（52885 次） | submit 1.1 s、flush 0.6 s |
+| 0.1.0.1174 | 3.65 | 15.5 s | 5.2 s | 0.57 s | submit 2.0 s、flush 1.1 s、append 1.0 s、order 0.9 s |
+
+最大瓶頸是頂點收集逐元素讀寫合併（write-combined、不快取）的頂點緩衝；改成每個 draw 每個緩衝一次大塊複製到快取記憶體，並共用 kernel lock。剩下的時間分散在批次組裝與 CPU 端頂點處理（這個驅動的頂點抓取在 CPU 上做，是架構限制）。
+
+**release 0.1.0.1175 實測**：
+
+| 項目 | 結果 |
+|---|---|
+| Direct2D（V3D／WARP） | 3.59 fps／33.9 fps（之前 2.1／33.4）；仍慢約 9 倍 |
+| D3D11 離屏（V3D／WARP） | 41.3／19.5 fps（之前 37.6／18.2） |
+| D3D11 上屏（V3D／WARP） | 26.4／18.3 fps |
+| Microsoft Solitaire Collection | 在 V3D 上執行、0 崩潰；程序 CPU 47.7%／單核（Basic Display 時 275%）；有 2 個 shader 因頂點 varying 數超過編譯器上限被跳過（登入／載入對話框的文字等少數內容不顯示） |
+| 小算盤、記事本（WinUI） | 在 V3D 上執行、0 崩潰 |
+| DWM | 單一程序、CreateDevice 穩定、Fault 0 |
+
+**FL 10_1 評估（未實作）**：需要 D3D10.1 DDI 介面（UMD 新入口與結構）、MSAA 4×（目前完全不支援多重取樣）、cube map 陣列、每個 render target 獨立混合、Gather4 等。V3D 7.1 硬體有 MSAA 4× 與 cube map；主要工作在 UMD／shader 編譯器（目前只支援單一 2D 材質格式家族、無深度測試、頂點抓取在 CPU）。實作 FL 10_1 才能讓 Edge／Chrome 用 GPU（ANGLE 需要它才給 OpenGL ES 3.0）。估計數週到數月。

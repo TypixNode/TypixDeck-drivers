@@ -16,6 +16,7 @@
 | `patches/0007-…one-shot…DDI-counters-handback` | DDI 計數 escape（`P5DD`）、沒 present 過就不把畫面拷回 GOP、registry one-shot（已被 0008 取代）、INF 0.1.0.1163 |
 | `patches/0008-…one-shot-via-flushed-marker-file` | one-shot 改成刪除並 flush `%SystemRoot%\Pi5GpuEnableOnce.flag`、INF 0.1.0.1164（開機時仍無法生效，見結果） |
 | `patches/0009-…INF-0.1.0.1165…` | 版本號（debug UMD 診斷包） |
+| `patches/0011-…XAML-apps-and-Direct2D-on-V3D` | 深度模板緩衝（惰性配置、依賴深度的 draw 跳過）、BC1/2/3 與常見 UNORM 材質 CPU 轉換、更多頂點格式、失敗 shader 不重編、頂點／索引讀取一次大塊複製（D2D 約 1.7 倍）、移除 draw 中的 escape；INF 0.1.0.1175 |
 | `patches/0010-…skip-untranslatable-draws-fold-float-loop-control` | shader 編譯器精確折疊浮點迴圈控制；UMD 無法轉譯的 draw 改為跳過＋計數（不再讓 runtime 移除 device）；Release 也先跑 kernel 封包驗證；跳過統計經 escape 回報 KMD；INF 0.1.0.1166 |
 | `build_vm.sh` | host 上跑（環境變數 `GPU_DPI_WORK`、`BUILD_VM`）：把 `$GPU_DPI_WORK/src` 送到 Windows 建置 VM `C:\pi5win\gpudpi\<tag>`，`build.ps1 -Driver pi5-graphics`，取回 `out/<tag>`，清掉 VM 目錄 |
 | `tools/*.ps1` | 裝置端：`install`、`arm`（`-NoSessionGate`）、`watchdog`（連續心跳 dead-man，不重開機）、`restore`、`heartbeat`、`capture`、`dpi_status`、`ddi_status`（含跳過的 draw 數與 shader hash）、`etw`（DXGI/DWM/D3D11/DxgKrnl ETW）、`screenshot`、`disarm`、`bootarm`／`bootwatch`（一次性開機測試） |
@@ -30,14 +31,14 @@ cd $REPO/third_party/windows-on-arm/damian-rpi5-windows-drivers && git archive H
 cd $W/src && git init -q && git add -A && git commit -qm base && git am $REPO/scripts/cm5_windows/gpu/dpi_target/patches/*.patch
 GPU_DPI_WORK=$W BUILD_VM=<user>@<windows-build-vm> $REPO/scripts/cm5_windows/gpu/dpi_target/build_vm.sh release Release     # 約 30 s；VM 需要約 200 MB 暫存，完成後刪掉
 ```
-目前上機版本 0.1.0.1166（patch 0001–0010，`<work-dir>/out/release7/`）：
+目前上機版本 0.1.0.1175（patch 0001–0011，`<work-dir>/out/release16/`）：
 
 | 檔案 | sha256 |
 |---|---|
-| `pi5-graphics/Pi5Graphics.sys` | `f47834402fd102a1dadfdbbc96fcae3b6ac04979171a5b7e97af2e737210eb8d` |
-| `pi5-graphics/Pi5D3D.dll` | `0a2cf47f7a64f17a8360321a8da8354cf31467678c6238d9e674b90e98d5f539` |
-| `pi5-graphics/Pi5GraphicsPower.sys` | `3fe83d285a19da51cc176bdbb490fabc4e2933a9dfa0e692ab4cd10b8e8295ef` |
-| `pi5-graphics/pi5graphics.inf` | `086280f9c9b2f6815f708af0d2549a0ccdf5fdc6b754d78f33729995c522bb30` |
+| `pi5-graphics/Pi5Graphics.sys` | `cec0499201c49c18ff96dce5576f5993af3f6cdfdfefd59c7cd3e7e8bab7a4f7` |
+| `pi5-graphics/Pi5D3D.dll` | `773354266264906767f2a169ff4f165ed137cae267e68ecfd4d028a262f12a76` |
+| `pi5-graphics/Pi5GraphicsPower.sys` | `28557395152f3dd698fa7a6ce0dfcb5b6b1ccf3916753b399a05da50634af4ea` |
+| `pi5-graphics/pi5graphics.inf` | `72723299b085272286bb95e56e4f8e2e3294b44cbf4a8908d55ff055482d944a` |
 
 （每次建置 DLL／cat 的雜湊都會變；重建後以 `build_vm.sh` 印出的為準。）
 
