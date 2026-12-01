@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="zh-Hant-TW">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pi 5 V3D Windows 驅動：繪圖 API 支援表</title>
+<style>
+  :root {
+    --bg: #fafaf9; --fg: #1c1917; --muted: #57534e; --line: #e7e5e4; --card: #ffffff;
+    --ok: #15803d; --ok-bg: #dcfce7; --maybe: #a16207; --maybe-bg: #fef9c3;
+    --todo: #1d4ed8; --todo-bg: #dbeafe; --no: #b91c1c; --no-bg: #fee2e2;
+    --cpu: #57534e; --cpu-bg: #f5f5f4;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #1c1917; --fg: #f5f5f4; --muted: #a8a29e; --line: #44403c; --card: #292524;
+      --ok: #86efac; --ok-bg: #14532d; --maybe: #fde047; --maybe-bg: #422006;
+      --todo: #93c5fd; --todo-bg: #1e3a8a; --no: #fca5a5; --no-bg: #7f1d1d;
+      --cpu: #d6d3d1; --cpu-bg: #44403c;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg);
+         font: 15px/1.6 -apple-system, "PingFang TC", "Microsoft JhengHei", "Noto Sans TC", sans-serif; }
+  main { max-width: 980px; margin: 0 auto; padding: 32px 20px 48px; }
+  h1 { font-size: 24px; margin: 0 0 4px; }
+  h2 { font-size: 18px; margin: 32px 0 12px; }
+  .sub { color: var(--muted); margin: 0 0 20px; }
+  .facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; }
+  .fact { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; }
+  .fact b { display: block; font-size: 20px; }
+  .fact span { color: var(--muted); font-size: 13px; }
+  .legend { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0; }
+  table { width: 100%; border-collapse: collapse; background: var(--card);
+          border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+  th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { font-size: 13px; color: var(--muted); font-weight: 600; }
+  tr:last-child td { border-bottom: none; }
+  td.api { font-weight: 600; white-space: nowrap; }
+  .tag { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 13px; font-weight: 600; white-space: nowrap; }
+  .ok { color: var(--ok); background: var(--ok-bg); }
+  .maybe { color: var(--maybe); background: var(--maybe-bg); }
+  .todo { color: var(--todo); background: var(--todo-bg); }
+  .no { color: var(--no); background: var(--no-bg); }
+  .cpu { color: var(--cpu); background: var(--cpu-bg); }
+  .src { color: var(--muted); font-size: 13px; white-space: nowrap; }
+  ul { padding-left: 20px; }
+  code { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 13px; }
+  @media (max-width: 640px) { td.api { white-space: normal; } .src { white-space: normal; } }
+</style>
+</head>
+<body>
+<main>
+  <h1>Pi 5 V3D Windows 驅動：繪圖 API 支援表</h1>
+  <p class="sub">TypixDeck 內建 DPI 屏 · 驅動 0.1.0.1166 · 2026-12-01 · 實測數字會隨 bring-up 測試更新</p>
+
+  <div class="facts">
+    <div class="fact"><b>10_0</b><span>回報的 Direct3D 功能層級</span></div>
+    <div class="fact"><b>D3D10.0</b><span>驅動實作的使用者模式介面</span></div>
+    <div class="fact"><b>WDDM 1.2</b><span>核心模式驅動模型</span></div>
+    <div class="fact"><b>1024×768 · 58 Hz</b><span>內建 RP1 DPI 屏輸出</span></div>
+  </div>
+
+  <h2>支援表</h2>
+  <div class="legend">
+    <span class="tag ok">可用</span><span class="tag maybe">應可用・待實測</span>
+    <span class="tag todo">待測</span><span class="tag no">不支援</span><span class="tag cpu">CPU 繪製</span>
+  </div>
+  <table>
+    <thead><tr><th>API</th><th>狀態</th><th>依據</th><th>說明</th></tr></thead>
+    <tbody>
+      <tr><td class="api">Direct3D 11（FL 10_0）</td><td><span class="tag ok">可用</span></td><td class="src">實測</td>
+          <td>D3D11 經 down-level 走 D3D10 介面。桌面合成器就用它，已確認畫面由 V3D 合成送到內建屏。</td></tr>
+      <tr><td class="api">Direct3D 11（FL 10_1、11_0+）</td><td><span class="tag no">不支援</span></td><td class="src">原始碼</td>
+          <td>驅動只回報 10_0；多數新遊戲要求 11_0，無法執行。</td></tr>
+      <tr><td class="api">Direct3D 10.0</td><td><span class="tag ok">可用</span></td><td class="src">原始碼</td>
+          <td>驅動直接實作的介面。</td></tr>
+      <tr><td class="api">Direct3D 10.1</td><td><span class="tag todo">待測</span></td><td class="src">原始碼</td>
+          <td>沒有 10.1 介面，預期失敗或降到 10.0。</td></tr>
+      <tr><td class="api">Direct2D</td><td><span class="tag maybe">應可用・待實測</span></td><td class="src">推論</td>
+          <td>建在 D3D11 之上，FL 10_0 足夠；Edge、Office、檔案總管等會用到。</td></tr>
+      <tr><td class="api">DirectWrite</td><td><span class="tag maybe">應可用・待實測</span></td><td class="src">推論</td>
+          <td>文字經 Direct2D 繪製。</td></tr>
+      <tr><td class="api">WebGL 1（Edge）</td><td><span class="tag todo">待測</span></td><td class="src">—</td>
+          <td>Edge 經 ANGLE 用 D3D11，看 <code>edge://gpu</code> 是否硬體加速。</td></tr>
+      <tr><td class="api">WebGL 2（Edge）</td><td><span class="tag todo">待測</span></td><td class="src">推論</td>
+          <td>對 D3D11 的要求可能高於 FL 10_0，可能被關閉。</td></tr>
+      <tr><td class="api">Compute shader（CS 4.0）</td><td><span class="tag todo">待測</span></td><td class="src">—</td>
+          <td>FL 10_0 下是選用能力。</td></tr>
+      <tr><td class="api">Direct3D 9</td><td><span class="tag no">不支援</span></td><td class="src">原始碼</td>
+          <td>驅動沒有 D3D9 入口；很多 2000 年代遊戲與舊工具開不起來。</td></tr>
+      <tr><td class="api">Direct3D 12</td><td><span class="tag no">不支援</span></td><td class="src">架構</td>
+          <td>需要 WDDM 2.0 以上的驅動模型。</td></tr>
+      <tr><td class="api">OpenGL</td><td><span class="tag no">無硬體驅動</span></td><td class="src">架構</td>
+          <td>沒有 OpenGL ICD；微軟的相容套件建在 D3D12 上，也用不了。</td></tr>
+      <tr><td class="api">Vulkan</td><td><span class="tag no">不支援</span></td><td class="src">架構</td>
+          <td>沒有 Vulkan 驅動。</td></tr>
+      <tr><td class="api">GDI（一般視窗）</td><td><span class="tag cpu">CPU 畫・GPU 合成</span></td><td class="src">架構</td>
+          <td>WDDM 下各家顯示卡都一樣：CPU 畫視窗內容，DWM 用 GPU 合成。</td></tr>
+      <tr><td class="api">硬體影片解碼</td><td><span class="tag no">不支援</span></td><td class="src">原始碼</td>
+          <td>未實作影片介面，影片由 CPU 解碼。</td></tr>
+    </tbody>
+  </table>
+
+  <h2>已知限制</h2>
+  <ul>
+    <li>開機時無法自動載入；目前靠開機後手動啟用並重啟桌面合成器。</li>
+    <li>垂直同步用輪詢，不是硬體中斷。</li>
+    <li>背光開關與亮度調整未做；內建屏與 HDMI 不能同時輸出。</li>
+    <li>著色器：迴圈次數 ≥64 的模糊效果仍超出材質讀取上限，該次繪圖會被跳過。</li>
+  </ul>
+
+  <h2>想要更廣的支援要做什麼</h2>
+  <table>
+    <thead><tr><th>目標</th><th>需要的工作</th></tr></thead>
+    <tbody>
+      <tr><td class="api">功能層級 10_1／11_0</td><td>補 D3D10.1／D3D11 介面、著色器編譯器與材質格式；逐項核對 V3D 硬體能力。</td></tr>
+      <tr><td class="api">D3D9 遊戲</td><td>實作 D3D9 使用者模式介面。</td></tr>
+      <tr><td class="api">D3D12</td><td>改為 WDDM 2.x 驅動模型，工作量最大。</td></tr>
+      <tr><td class="api">OpenGL</td><td>有 D3D12 後才能用微軟的 GLOn12，或自寫 OpenGL 驅動。</td></tr>
+    </tbody>
+  </table>
+</main>
+</body>
+</html>
