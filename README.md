@@ -10,9 +10,10 @@ GOP framebuffer 交給 Windows（Basic Display 直接用）。**只寫好程式�
 |---|---|
 | `patches/0001-cm5-wifi-base-v5.patch` | **CM5 現在跑的 Wi-Fi 修改（cm5wifi v5）**：D0 sd2 fsel=1、SDIO2 cfg（強制 card-detect、CQ_CAP=0x30C8、SD_PIN_SEL=SD）。由 `scripts/cm5_windows/uefi_build_cm5_wifi.sh` 第一段重建，和公開 repo `rpi-windows-arm64-drivers/uefi/edk2-platforms-cm5-wifi-base.patch` 程式碼相同 |
 | `patches/0002-rp1-dpi-gop.patch` | DPI 修改 + GPIO18 背光（edk2-platforms 313a891 + 0001 為基準） |
+| `patches/0004-bcm2712-usb-hcd-power.patch` | **2026-12-01**：ReadyToBoot（ACPI 模式）打開 BCM2712 DWC2（ACPI `USB0`/`RPI101A`）的韌體電源域，給 Windows DWC2 驅動用。見下方「DWC2 USB 電源域」。公開 repo 同內容：`rpi-windows-arm64-drivers/uefi/edk2-platforms-bcm2712-usb-hcd-power.patch` |
 | `patches/0003-cm5-v6-antenna-broken-cd.patch` | **選用**的 v6 增量：AON5/6 天線開關、TF 不可移除。CM5 現在沒跑這段，查不到測試紀錄；`apply_patches.sh --antenna` 才套 |
-| `apply_patches.sh` | host：從乾淨的 `~/pi5win_work/uefi_src/rpi5-uefi` 複製一份並套 0001(+0003)+0002 |
-| `build_host.sh` | host（macOS arm64）上編 TF-A + EDK2，`[BL_PERCENT=..] build_host.sh <樹> <預設模式0/1/2> <輸出.fd>` |
+| `apply_patches.sh` | host：從乾淨的 `~/pi5win_work/uefi_src/rpi5-uefi` 複製一份並套 0001(+0003)+0002+0004 |
+| `build_host.sh` | host（macOS arm64）上編 TF-A + EDK2，`[BL_PERCENT=..] [USB_HCD=0/1] build_host.sh <樹> <預設模式0/1/2> <輸出.fd>` |
 | `rp1dpi_uefi_vars.ps1` | Windows：讀 `Rp1DpiStatus` 診斷（v1 96 bytes／v2 152 bytes 含背光）、讀／改 `Rp1DpiMode` |
 
 產物（host `~/pi5win_work/cm5/`，sha256 也記在同目錄 `SHA256SUMS_dpi.txt`）：
@@ -20,13 +21,51 @@ GOP framebuffer 交給 Windows（Basic Display 直接用）。**只寫好程式�
 | 檔案 | 內容 | sha256 |
 |---|---|---|
 | `RPI_EFI_dpi.fd` | v5 基準 + DPI，預設 0 = HDMI（DPI、GPIO18 都不碰，行為應同 v5，多一個設定頁）。版本字串 `21c5034-cm5wifi-dpi0-bl100` | `ef191bc42633414de51a04175b4b13ebcecb8162a2a2845c9783e45c7378b222` |
-| `RPI_EFI_dpi_auto.fd` | 同上，預設 1 = Auto（有 HDMI 螢幕用 HDMI，否則點 DPI 屏＋背光）。`21c5034-cm5wifi-dpi1-bl100` | `c9fd2d32103491747cd19e46324e2c1c9c0f0d47f6fa999e641c8275d092bc4b` |
+| `RPI_EFI_dpi_auto.fd` | 同上，預設 1 = Auto（有 HDMI 螢幕用 HDMI，否則點 DPI 屏＋背光）。`21c5034-cm5wifi-dpi1-bl100`。**2026-12-01 起 CM5 上跑的就是這版**（0001+0002） | `c9fd2d32103491747cd19e46324e2c1c9c0f0d47f6fa999e641c8275d092bc4b` |
+| `RPI_EFI_dpi_usb.fd` | 2026-12-01：0001+0002+**0004**，預設 HDMI。`21c5034-cm5wifi-dpi0-bl100-usb1`。未上機 | `92724fcb4597609eea2538f4c5297b7e29b5acdfc14c251de86eb14c231d30d9` |
+| `RPI_EFI_dpi_auto_usb.fd` | 2026-12-01：0001+0002+**0004**，預設 Auto（= c9fd2d32 那版＋USB 電源域）。`21c5034-cm5wifi-dpi1-bl100-usb1`。未上機 | `37b3fffa9153a3b303d28de16d29606dd3db160fb9c7710fb20e3183ae81ffda` |
 | `RPI_EFI_dpi.fd.prev` / `RPI_EFI_dpi_auto.fd.prev` | 第一版（v6 基準、沒有背光），保留對照，**不要用** | `e55b8e68…` / `f2d367a1…` |
 | `~/pi5win_work/dpi/RPI_EFI_dpi_force_bl50_compilecheck.fd` | 只驗證 PWM 背光路徑能編譯（模式 2、50 %），不要刷 | `4f7546ca…` |
 
 編譯環境：host Mac，Homebrew `aarch64-linux-gnu-gcc` 15.2、`acpica`、`make`(gmake)、`gnu-sed`、`coreutils`，
 `-Wall -Werror` 通過。**注意編譯器和 v5 不同**（v5 是在 .8 上用 Debian 原生 gcc 編的），所以就算原始碼相同，
 二進位也不同；host 編譯器的產物都還沒上過機（第一次上機同時驗證這件事）。編譯產物每次 sha 不同（內含時間戳）。
+
+## DWC2 USB 電源域（0004，2026-12-01，只編譯、未上機）
+
+BCM2712 的 DWC2（`usb@480000`，ACPI `USB0` `RPI101A`，FE2.1 hub／內建鍵盤所在）在 VideoCore 韌體的電源域裡，
+Windows 開機路徑上沒人打開它（`RPi5.dsc` 沒有 `DwUsbHostDxe`）。0004 在 `RpiPlatformDxe` `OnReadyToBoot`、
+`InstallAcpiTables()` 之前（只在 ACPI 模式）打開：
+
+1. `SET_POWER_STATE`（0x00028001）device **3**、on＋wait，再用 `GET_POWER_STATE`（0x00020001）讀回。
+2. 讀回不是「on 且存在」才改試新介面 `SET_DOMAIN_STATE`（0x00038030）domain **7**，再 `GET_DOMAIN_STATE`（0x00030030）讀回。
+3. 結果寫進揮發性變數 `UsbHcdPowerStatus`（`gRpiPlatformFormSetGuid`，8×UINT32：Version=1、Final（1=開）、
+   LegacySetStatus、LegacyGetStatus、LegacyGetState、DomainSetStatus、DomainGetStatus、DomainGetState；
+   status 是 EFI_STATUS 低 32 位，例 7 = DEVICE_ERROR、3 = UNSUPPORTED；0xFFFFFFFF = 沒跑這步）。UEFI Shell：`dmpstore UsbHcdPowerStatus`。
+4. `RpiFirmwareDxe` 協定尾端加一個開機期 `Property()`（單一 raw tag），前面成員不動。
+5. `RPi5.dsc` `DEFINE RPI_USB_HCD_POWER_ON = 1`，只傳給 RpiPlatformDxe；`USB_HCD=0 build_host.sh ...` 可編出不呼叫的版本（版本字串 `-usb0`）。
+
+id 的依據（Linux `rpi-6.12.y`，2026-12-01 抓的原檔在 host `~/pi5win_work/dpi/linux_ref/usbpwr/`）：
+- `drivers/pmdomain/bcm/raspberrypi-power.c`：其他域只有在韌體支援新介面時才用 `SET_DOMAIN_STATE`（id = dt index + 1），
+  **USB 是唯一固定走舊介面的**：`rpi_init_old_power_domain(..., RPI_POWER_DOMAIN_USB, RPI_OLD_POWER_DOMAIN_USB /*3*/, "USB")`，
+  註解是「so that we can turn it on even if the firmware hasn't been updated」，沒有分 SoC。
+- `bcm2712-rpi.dtsi`、`bcm2712-rpi-cm5.dtsi`：`&usb { power-domains = <&power RPI_POWER_DOMAIN_USB>; }`（dt index 6）。
+  所以 Linux 在 CM5 上開 dwc2 用的就是 0x28001/id 3；TypeX Stack（<lan-ip>）Linux 下 FE2.1 hub 掛 dwc2 能用＝韌體有回應這個呼叫（間接證據）。
+- 韌體 wiki Mailbox property interface：device id 3 = USB HCD；Get 0x00020001、Set 0x00028001，state bit0 on、bit1 wait（set）/不存在（get）。
+- `bcm2712-ds.dtsi` `usb@480000`：`clocks = <&clk_usb>` 是 480 MHz `fixed-clock`（沒有可開關的時鐘）、`phys = <&usbphy>` 是
+  `usb-nop-xceiv`（沒東西要開）、沒有 `resets`；中斷 `GIC_SPI 73 IRQ_TYPE_LEVEL_HIGH`。所以除了電源域不用再做別的。
+- 2026-12-01 想在 .38 上用 `vcmailbox` 唯讀查 GET_POWER_STATE(3)，host ping 不到（Host is down），沒查成。
+
+ACPI `USB0`（`Bcm2712Peripherals.asi`）不用改：MMIO 0x10_0048_0000/64 KB、`Interrupt (Level, ActiveHigh) {105}`（= SPI 73+32，和 Linux 一致）、
+`_STA 0x0F`、`_CCA 0`（非一致性，對）；沒有 `_DMA`，PIO 模式不需要。日後做 buffer DMA（HCDMA 32 位）時再考慮加限制在 4 GB 以下的 `_DMA`。
+不加 `_CID "DWC_OTG"`。
+
+**GT911 ACPI patch（公開 repo `uefi/edk2-platforms-typixdeck-gt911-acpi.patch`）這版沒放**：`gt911touch.inf` 同一個 install section 同時比對
+`Root\TypixDeckGt911` 和 `ACPI\TPDK0911`，driver store 裡已經有這個 INF，韌體一出現 `TPD0` 節點 PnP 就會自動綁第二個實例；兩個實例共用
+同一個 service 的 `Parameters`（`StartGuard`、`Disable` 是 service 層級，沒辦法只關其中一個），而且都碰 GPIO10/11：root 實例 bit-bang
+（`rp1i2c.c` 啟動時若 funcsel 不是 GPIO 就放棄），ACPI 實例經 I2C1 控制器（`PinFunction` 改到 GPIO10/11，會把腳切到 I2C 功能）。
+誰先起來決定結果，可能變成觸控掉線、兩個觸控 HID 或 root 版因腳被佔而放棄；驅動 README 自己也寫「換這版韌體前先移除 root 裝置」。
+要安全納入：先在 Windows 跑 `install.ps1 -Uninstall`（或只移除 `Root\TypixDeckGt911` 裝置）、確認 SPB 路徑可用，或讓 `TPD0._STA` 由 setup 變數控制、預設 0。
 
 ## 基準版本：CM5 上跑的是 v5，不是 v6（2026-11-30 實查）
 
@@ -195,6 +234,11 @@ copy RPI_EFI_dpi.fd RPI_EFI.fd          # 或 RPI_EFI_dpi_auto.fd
 **不要**用 `RPI_EFI_v6.fd` 回復（那不是板上跑過的版本）。原版在 `RPI_EFI.fd.v038.bak`。
 DPI 屏不亮又沒有 HDMI 可看 Setup 時，直接換回檔案即可（變數跟著檔案一起重置）。在 IO Board 上接 HDMI 螢幕時，Auto 模式會自己走 HDMI。
 
+0004（USB 電源域）版同樣換檔：板上現在是 c9fd2d32（Auto），先 `copy RPI_EFI.fd RPI_EFI.fd.pre-usb.bak`，再把
+`RPI_EFI_dpi_auto_usb.fd` 複製成 `RPI_EFI.fd`（IO Board／HDMI 用 `RPI_EFI_dpi_usb.fd`）；回復就把 `.pre-usb.bak` 複製回去。
+換檔一樣會把 UEFI 變數重置成預設（`Rp1DpiMode` 回到編譯預設）。開機後 Setup 首頁版本字串應為 `...-usb1`；
+UEFI Shell `dmpstore UsbHcdPowerStatus` 第 2 個 UINT32（Final）= 1 表示電源域已開。DWC2 驅動在 Windows 下第一次碰 MMIO 前先確認這個。
+
 ## 重新編譯
 ```
 ssh <user>@<build-host>
@@ -205,7 +249,10 @@ bash $S/build_host.sh ~/pi5win_work/dpi/rpi5-uefi 1 ~/pi5win_work/cm5/RPI_EFI_dp
 BL_PERCENT=60 bash $S/build_host.sh ...  # 背光改 PWM 60 %；BL_PERCENT=0 = 不碰 GPIO18
 ```
 每次都會刪 `Build/RPi5` 全量重編（約 1 分鐘；EDK2 的 makefile 不追蹤 `-D` 改變）。版本字串（SMBIOS／Setup 首頁）是
-`21c5034-<cm5wifi|cm5v6>-dpi<模式>-bl<背光%>`，可用來確認板上跑的是哪一版。
+`21c5034-<cm5wifi|cm5v6>-dpi<模式>-bl<背光%>-usb<0|1>`（2026-12-01 起多 `-usb`；之前的版本沒有），可用來確認板上跑的是哪一版。
+2026-12-01 的 `*_usb.fd` 編法：`rm -rf ~/pi5win_work/dpi/rpi5-uefi; apply_patches.sh`，再
+`build_host.sh <樹> 0 ~/pi5win_work/cm5/RPI_EFI_dpi_usb.fd`、`build_host.sh <樹> 1 ~/pi5win_work/cm5/RPI_EFI_dpi_auto_usb.fd`。
+編之前確認過舊樹的 edk2-platforms 和「乾淨 313a891 + 0001 + 0002」逐檔相同、edk2／non-osi／TF-A 沒改，Build 裡的 fd 就是 c9fd2d32，所以 0004 是疊在 c9fd2d32 的原始碼上。
 `build_host.sh` 2026-11-30 修正：`edksetup.sh` 會解析 `$@`，原本把本腳本的參數吃掉、在全新樹上不建 `Conf/`；現在先 `set --`
 並預先 export `EDK_TOOLS_PATH`/`CONF_PATH`。
 .8 的 `~/uefi_build/rpi5-uefi` 目前套的是 v5 還是 v6 沒有再確認；要在 .8 編，先比對 `Peripherals.c` 有沒有 `CM5PATCH v6`。
@@ -216,3 +263,34 @@ BL_PERCENT=60 bash $S/build_host.sh ...  # 背光改 PWM 60 %；BL_PERCENT=0 = �
   `drivers/gpu/drm/rp1/rp1-dpi/rp1_dpi_hw.c`、`rp1_dpi_cfg.c`、`rp1_dpi.c`、`drivers/clk/clk-rp1.c`、`drivers/pinctrl/pinctrl-rp1.c`、
   `arch/arm64/boot/dts/broadcom/rp1.dtsi`、`bcm2712.dtsi`（https://github.com/raspberrypi/linux/tree/rpi-6.12.y）。
 - UEFI：damian5466/rpi5-uefi 21c5034、edk2-platforms 313a891（`Rp1BusDxe`、`DisplayDxe`、`Bcm2712PciHostBridgeLib`）。
+
+## 0005：USB 電源域改成「檔案觸發、一次性、有記錄」（2026-12-01，未上機）
+
+usb1（0004）上機結果：換檔後第 1、2 次冷開機黑屏（背光亮），第 3 次進 Windows，`UsbHcdPowerStatus` =
+`1 0 7 0 0 7 0 0`：舊介面 SET 回 EFI_DEVICE_ERROR（7＝EFI_DEVICE_ERROR 的低 32 位元）、GET 成功但狀態 0（沒開）；
+新介面 SET_DOMAIN_STATE(7) 韌體回錯誤碼、GET 成功狀態 0。分析與下一步見 rpi-windows-arm64-drivers
+`drivers/usb-dwc2/docs/POWER_EXPERIMENTS.md`。
+
+**重要：換 .fd 會把 NVRAM 洗掉。** 本樹 `FILE_NVRAM = FALSE`，UEFI 變數（含 Windows Boot Manager 開機項、
+BootOrder、所有設定）存在 `RPI_EFI.fd` 檔案本身的 0x1d0000–0x1f0000，板上的 c693e2f0 推測就是
+c9fd2d32＋存下來的變數。usb1 換檔時這些全部回到預設值，這本身就可能造成前兩次開機異常。之後換檔一律用
+`nvram_transplant.py` 把板上現用 .fd 的 NV 區搬到新檔：
+
+```
+python3 nvram_transplant.py NEW.fd BOARD_RPI_EFI.fd OUT.fd --reference RPI_EFI_dpi_auto.fd
+```
+
+（`--reference` 會先證明板上檔案除了 NV 區之外跟 c9fd2d32 完全相同，不同就拒絕。）
+
+0005 內容（`patches/0005-usb-hcd-power-armed-logged.patch`，疊在 0004 上）：
+- ReadyToBoot 時找放 `RPI_EFI.fd` 的 FAT 分割區；**沒有 `USBPWR.ARM` 就什麼都不做**（和 c9fd2d32 行為相同）。
+- 有 `USBPWR.ARM`：讀模式數字、**先刪檔並 flush，再碰 mailbox**，所以就算卡死，下次開機也不會再做。
+  模式 1＝Linux 作法 SET(3, on) 不帶 wait 位元＋每 10 ms GET 輪詢（最多 50 次）；2＝usb1 作法（on|wait）；
+  3＝新介面 SET_DOMAIN_STATE(7)；4＝只讀（兩種 GET，不 SET）。
+- 每一步（EFI 狀態、韌體 response word、state、耗時 µs）append 到 `USBPWR.LOG` 並 flush，斷電也留得住；
+  `USBPWR.LOG` 存在時，沒 arm 的開機也記一行（看得出是否走到 ReadyToBoot）。
+- Windows 端：`usbpwr_arm.ps1 -Boot <PI5BOOT 根目錄> -Mode N` 設定下次開機，`-Show` 看記錄。
+
+| 檔案 | 說明 | SHA256 |
+|---|---|---|
+| `RPI_EFI_dpi_auto_usb2arm.fd` | 0001+0002+0004+0005，預設 Auto，`21c5034-cm5wifi-dpi1-bl100-usb2arm`。**未上機**；上機前先用 `nvram_transplant.py` 搬板上 NVRAM | `eb1751474431f1adca20397038c21c01e2847043740d2b96df5b91c6aca68684`（搬 NVRAM 前） |
