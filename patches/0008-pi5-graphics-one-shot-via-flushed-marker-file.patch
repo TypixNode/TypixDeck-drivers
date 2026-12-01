@@ -1,0 +1,84 @@
+From 09a2a0889a3eb45816be698db73cb0c77a4e03da Mon Sep 17 00:00:00 2001
+From: TypixDeck <typixdeck@users.noreply.local>
+Date: Tue, 1 Dec 2026 08:35:33 -0400
+Subject: [PATCH] pi5-graphics: one-shot via flushed marker file; INF
+ 0.1.0.1164
+
+Boot test: ZwFlushKey on the service key fails with
+STATUS_REGISTRY_IO_FAILED (0xC000014D) at display AddDevice time, so the
+registry EnableOnce was (correctly) never honoured. Use
+%SystemRoot%\Pi5GpuEnableOnce.flag instead: delete it, flush the
+directory (forces the NTFS log), verify it is gone, and only then open the
+gate (traces 172/173).
+---
+ pi5-graphics/kmd/driver.cpp  | 38 ++++++++++++++++++++++--------------
+ pi5-graphics/pi5graphics.inf |  2 +-
+ 2 files changed, 24 insertions(+), 16 deletions(-)
+
+diff --git a/pi5-graphics/kmd/driver.cpp b/pi5-graphics/kmd/driver.cpp
+index 31ac16e..35e8658 100644
+--- a/pi5-graphics/kmd/driver.cpp
++++ b/pi5-graphics/kmd/driver.cpp
+@@ -361,23 +361,31 @@ static BOOLEAN KeyIsVolatile(HANDLE key){
+     if(NT_SUCCESS(status)){(void)ZwDeleteKey(probe);ZwClose(probe);}
+     return FALSE;
+ }
+-// One-shot boot enable: non-volatile Parameters\\EnableOnce=1 opens the gate
+-// for exactly one AddDevice. The value is deleted and the key flushed to disk
+-// BEFORE anything else happens; if either step fails (or the value is still
+-// readable afterwards) the gate stays closed. A crash or hang during that boot
+-// therefore can never repeat: the next boot finds no EnableOnce.
++// One-shot boot enable. bootarm.ps1 creates the marker file
++// %SystemRoot%\\Pi5GpuEnableOnce.flag; it opens the gate for exactly one
++// AddDevice. The file is deleted and the deletion flushed to disk (directory
++// flush forces the NTFS log) BEFORE anything else happens; if any step fails or
++// the file is still visible afterwards, the gate stays closed. A crash or hang
++// during that boot therefore can never repeat. (A registry value cannot be
++// used: ZwFlushKey fails with STATUS_REGISTRY_IO_FAILED this early in boot.)
+ static BOOLEAN ConsumeEnableOnce(){
+-    HANDLE key=OpenServiceKey(L"\\Parameters",KEY_QUERY_VALUE|KEY_SET_VALUE);
+-    if(!key)return FALSE;
+-    BOOLEAN consumed=FALSE;
+-    if(QueryParameter(key,L"EnableOnce",0)==1){
+-        UNICODE_STRING name=RTL_CONSTANT_STRING(L"EnableOnce");
+-        NTSTATUS deleted=ZwDeleteValueKey(key,&name);
+-        NTSTATUS flushed=NT_SUCCESS(deleted)?ZwFlushKey(key):STATUS_UNSUCCESSFUL;
+-        consumed=NT_SUCCESS(deleted)&&NT_SUCCESS(flushed)&&QueryParameter(key,L"EnableOnce",0)==0;
+-        Pi5Trace(172,consumed?STATUS_SUCCESS:STATUS_UNSUCCESSFUL,static_cast<ULONG>(deleted),static_cast<ULONG>(flushed));
++    UNICODE_STRING marker=RTL_CONSTANT_STRING(L"\\SystemRoot\\Pi5GpuEnableOnce.flag"),directory=RTL_CONSTANT_STRING(L"\\SystemRoot");
++    OBJECT_ATTRIBUTES attrs;IO_STATUS_BLOCK io;FILE_NETWORK_OPEN_INFORMATION info;
++    InitializeObjectAttributes(&attrs,&marker,OBJ_KERNEL_HANDLE|OBJ_CASE_INSENSITIVE,nullptr,nullptr);
++    if(!NT_SUCCESS(ZwQueryFullAttributesFile(&attrs,&info)))return FALSE; // no marker: normal boot
++    HANDLE file=nullptr;
++    NTSTATUS deleted=ZwOpenFile(&file,DELETE|SYNCHRONIZE,&attrs,&io,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,FILE_NON_DIRECTORY_FILE|FILE_SYNCHRONOUS_IO_NONALERT);
++    if(NT_SUCCESS(deleted)){FILE_DISPOSITION_INFORMATION disposition={TRUE};deleted=ZwSetInformationFile(file,&io,&disposition,sizeof(disposition),FileDispositionInformation);ZwClose(file);}
++    NTSTATUS flushed=STATUS_UNSUCCESSFUL;
++    if(NT_SUCCESS(deleted)){
++        OBJECT_ATTRIBUTES dirAttrs;InitializeObjectAttributes(&dirAttrs,&directory,OBJ_KERNEL_HANDLE|OBJ_CASE_INSENSITIVE,nullptr,nullptr);HANDLE dir=nullptr;
++        flushed=ZwOpenFile(&dir,FILE_ADD_FILE|SYNCHRONIZE,&dirAttrs,&io,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,FILE_DIRECTORY_FILE|FILE_SYNCHRONOUS_IO_NONALERT);
++        if(NT_SUCCESS(flushed)){flushed=ZwFlushBuffersFile(dir,&io);ZwClose(dir);}
+     }
+-    ZwClose(key);
++    NTSTATUS after=ZwQueryFullAttributesFile(&attrs,&info);
++    const BOOLEAN consumed=NT_SUCCESS(deleted)&&NT_SUCCESS(flushed)&&(after==STATUS_OBJECT_NAME_NOT_FOUND||after==STATUS_OBJECT_PATH_NOT_FOUND);
++    Pi5Trace(172,consumed?STATUS_SUCCESS:STATUS_UNSUCCESSFUL,static_cast<ULONG>(deleted),static_cast<ULONG>(flushed));
++    Pi5Trace(173,after,consumed);
+     return consumed;
+ }
+ static BOOLEAN ReadBringUpParameters(PI5_RP1_DPI_CONFIG *dpi){
+diff --git a/pi5-graphics/pi5graphics.inf b/pi5-graphics/pi5graphics.inf
+index d4db230..00724c9 100644
+--- a/pi5-graphics/pi5graphics.inf
++++ b/pi5-graphics/pi5graphics.inf
+@@ -3,7 +3,7 @@ Signature="$WINDOWS NT$"
+ Class=Display
+ ClassGuid={4d36e968-e325-11ce-bfc1-08002be10318}
+ Provider=%Provider%
+-DriverVer=12/01/2026,0.1.0.1163
++DriverVer=12/01/2026,0.1.0.1164
+ CatalogFile=pi5graphics.cat
+ PnpLockdown=1
+ [Manufacturer]
+-- 
+2.54.0 (Apple Git-157)
+

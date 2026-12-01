@@ -1,6 +1,6 @@
 # Pi5Graphics RP1 DPI target：第一次上機結果（2026-12-01）
 
-**結論：驅動能接手 RP1 DPI（StartDevice stage 10、裝置 OK、1024×768@57、WDDM 1.2／FL 10_0），但實體面板全黑（使用者在現場目視確認），所以還沒成功。已 disarm 回 Basic Display。**
+**結論（第三輪更新）：黑畫面根因找到並修好——Windows DWM 的模糊 pixel shader 用浮點迴圈計數器，驅動的 DXBC→QPU 編譯器無法把迴圈條件折成常數 → draw 回 DXGI_DDI_ERR_UNSUPPORTED → D3D11 runtime 以「bad UMD error」移除 device → DWM 每秒約 60 次重建、從不 present。0.1.0.1166（release KMD＋release UMD）下，重啟後的 DWM 在 V3D 上合成、flip 到 RP1 DPI（Present 持續增加、0 個 draw 被跳過、DMA 內容非 0、underflow 0）。實體面板尚未目視確認。開機載入一次的方案已放棄。**
 
 ## 上機前修正（相對 2026-12-01 編譯版）
 | patch／檔案 | 內容 |
@@ -36,3 +36,43 @@ arm #2 證據（遠端）：
 ## 需要人在現場才能驗的
 - 實體面板內容（每次 arm／disarm 後）。
 - disarm 後面板是否回到 Windows 桌面（本次 disarm 後尚未確認）。
+
+## 第二輪（同日）：DDI 計數、one-shot 開機測試、DWM 重啟
+
+新增（patch 0007／0008、`tools/ddi_status.ps1`、`bootarm.ps1`、`bootwatch.ps1`）：
+- `P5DD` escape：各 DDI 呼叫次數、最後一次 SetVidPnSourceAddress、V3D job 提交／完成。
+- 交還修正：沒有 present 過（Presents ≤ 1）就不把 front 拷回 GOP framebuffer。
+- one-shot 開機啟用：AddDevice 第一件事是消耗一次性標記（刪除＋flush＋確認消失），任一步失敗就不開 gate。
+- 開機看門狗 `TypixGpuDpiBootWatch`（開機觸發、SYSTEM、跑完自刪）：gate 由 one-shot 打開就跑 300 s dead-man，否則立即還原。
+
+| 測試 | 結果 |
+|---|---|
+| live arm #3（0.1.0.1163） | Present 2、SetVidPnSourceAddress 5、CommitVidPn 1；SubmitCommand≈Render 持續增加且全部完成、Fault 0；**CreateDevice 15 s 內 5376→6275（約 60/s）**、CreateAllocation 約 1300/s |
+| 開機 #1（registry `EnableOnce`） | trace 172：刪除成功，但 `ZwFlushKey` = `0xC000014D`（STATUS_REGISTRY_IO_FAILED，顯示卡 AddDevice 時 hive 還不能 flush）→ 依設計**不開 gate**，Basic Display。BootWatch 在開機約 3 分鐘後才執行，還原並自刪 |
+| live 測 marker 檔 one-shot（0.1.0.1164，`arm.ps1 -NoSessionGate`） | gate = {1,0,0,1,1}、標記檔已刪、stage 10：消耗邏輯本身正確 |
+| 開機 #2（`%SystemRoot%\Pi5GpuEnableOnce.flag`） | 沒有 trace 172 → 開機時第一步查詢標記檔就失敗（狀態碼這版沒記）→ **不開 gate**，Basic Display。BootWatch 還原並自刪 |
+| live arm #5＋強制結束 dwm.exe（winlogon 自動重啟） | 結束前：Present 0、SetVidPnSourceAddress 1（位址 0、flags 0x1）、CreateDevice 5263 遞增。新 DWM 起來 35 s 後：Present 1、SetVidPnSourceAddress 仍 1、CreateDevice 7295（仍約 60/s）。**全新的 DWM 一樣不 present** |
+
+判讀：
+- 「live 切換」不是原因：重啟後全新的 DWM 也一樣。dxgkrnl 有呼叫 SetVidPnSourceAddress（位址 0 表示還沒有 primary），V3D job 都有完成，但沒人建立 primary／present，而 D3D device 被反覆重建（載入 Pi5D3D.dll 的行程：dwm、explorer、Taskmgr、TextInputHost、ApplicationFrameHost）。最可能是 UMD／DXGI 在 DPI 拓樸（source 0→target 2、target 類型 INTERNAL、3 個 child／2 個 source）下某個查詢或建立失敗，DWM 退出 device 重試。HDMI 開機（同一份 UMD／KMD）在這台曾經正常。
+- 下一步：在 arm 期間錄 ETW（DXGI、DxgKrnl、Dwm-Core、D3D10/11 provider）找 device 建立失敗的 HRESULT；在 UMD 加 CreateDevice／OpenAdapter／GetCaps 失敗計數；檢查 DXGI output 列舉（VidPN source → target 2）是否回傳錯誤。
+- 開機 one-shot：顯示卡 AddDevice 時 registry 不能 flush、檔案系統（`\SystemRoot`）查詢也失敗。這個階段要做到「先持久化消耗、再啟用」，可能只能把開機啟用延到 hive 可寫之後（例如 AddDevice 先拒絕，由開機後的工作觸發重新列舉，等於 live arm）。開機 #2 後還發現 BootWatch 記錄「停用成功」，但後來裝置變回已啟用（problem 31），原因未明。
+- 共重開機 2 次（使用者同意），都正常回來，每次都重新啟用 USB。
+
+最後狀態：`ACPI\RPI1001\0` 停用（problem 22）、Basic Display OK、沒有 Typix 排程工作、沒有標記檔／Session／EnableOnce，USB／Wi‑Fi／觸控 OK。驅動套件 0.1.0.1164 留在 DriverStore（裝置停用，開機不載入）。
+
+## 第三輪（同日）：根因與修正
+
+| 步驟 | 證據 |
+|---|---|
+| ETW（DXGI、Dwm-*、Direct3D11、D3D10Level9、DxgKrnl） | 只有 dwm 在用 D3D；Direct3D11 事件 1820「Removing device due to bad UMD error」，HRESULT `0x887B0002`（DXGI_DDI_ERR_UNSUPPORTED），每次後面接整個 device 重建 |
+| debug UMD 逐行程記錄 | dwm：`active shader: loop exit must be uniform and constant at token 672 opcode 3`（shader `c0a3870d`，765 words）→ `rejected draw … viewport 0,0,512,512` → `Draw failed: 887b0002`；explorer／TextInputHost／ApplicationFrameHost 沒有失敗 |
+| shader 反組譯 | 兩段模糊迴圈：整數計數（每次 16 個 sample，已可折疊）＋浮點計數的收尾迴圈（`ge r3.y, r3.x, r0.z` / `breakc`，`r0.z = itof(...)`）；編譯器原本只折疊整數運算 |
+| 暫時繞過（debug 旗標跳過該 draw） | device 不再重建；舊 DWM 仍不 present；重啟 DWM 後建立 primary、開始 flip（Present 43） |
+| 修正（patch 0010） | 精確浮點折疊（itof／utof 含整數常數字、ftoi／ftou、add／sub／mul／比較，限兩邊都是 < 2^24 的整數值 code literal）；UMD 預設跳過無法轉譯的 draw 並計數，不再回報讓 runtime 移除 device 的錯誤 |
+| 離線測試（host 上 clang 編 `native/shader.cpp`） | `c0a3870d` 在 n=0..33 都能編譯，texture lookup 數剛好 2n；n≥64 仍超過 lookup 上限（現在會被跳過而非致命） |
+| live（0.1.0.1166，release＋release，接充電器） | 重啟 DWM 後 Present 182→248、SetVidPnSourceAddress 187→253、CreateDevice 穩定 18、SkippedDraws 0、job 3679/3679、Fault 0、DPI 約 58 Hz、underflow 0、DMA 在 segment 內且非 0；桌面截圖正常（DWM 合成結果，非實體面板） |
+
+依你列的假設逐一排除：primary 建立／pin 正常（DWM 建出 1024×768 fmt 87 primary、SetDisplayMode 成功）；standard allocation 的 pitch／格式與 stride 4096 一致；輪詢 vsync 正常（ControlInterrupt 開關、通知送出、flip 有完成）。HDMI 路徑讀碼比對：vsync／flip 完成邏輯與 DPI 相同，差異只在 target id。
+
+另：兩次斷線分析（無 bugcheck、無 dump；第二次在 GPU 未載入、USB arm 重啟 dwc2 時，未接充電）見時間軸；第一次（armed 中）無法與硬當機區分。

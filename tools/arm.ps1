@@ -16,7 +16,7 @@
 # 4. pnputil /enable-device ACPI\RPI1001\0
 # Prints the token. Keep it alive with heartbeat.ps1 -Token <token>.
 [CmdletBinding()]
-param([int]$TimeoutSec = 240, [string]$Dir = 'C:\pi5setup\gpudpi')
+param([int]$TimeoutSec = 240, [string]$Dir = 'C:\pi5setup\gpudpi', [switch]$NoSessionGate)
 $ErrorActionPreference = 'Stop'
 $id = 'ACPI\RPI1001\0'
 New-Item $Dir -ItemType Directory -Force | Out-Null
@@ -27,7 +27,8 @@ $ver = (Get-PnpDeviceProperty -InstanceId $id -KeyName DEVPKEY_Device_DriverVers
 if ($ver -notmatch '^0\.1\.0\.11[6-9]\d$') { throw "$id driver is $ver, not a TypixDeck DPI build 0.1.0.1161+ (run install.ps1)." }
 foreach ($f in 'watchdog.ps1', 'restore.ps1') { if (!(Test-Path (Join-Path $Dir $f))) { throw "Missing $Dir\$f" } }
 
-# 1. gate
+# 1. gate (-NoSessionGate: rely on a one-shot marker instead; used to test it live)
+if (!$NoSessionGate) {
 $params = 'SYSTEM\CurrentControlSet\Services\Pi5Graphics\Parameters'
 $base = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($params, $true)
 if (!$base) { throw 'No Pi5Graphics\Parameters key (INF not installed?).' }
@@ -39,6 +40,7 @@ try {
     $s.SetValue('Enable', 1, [Microsoft.Win32.RegistryValueKind]::DWord); $s.Close()
 } finally { $base.Close() }
 L 'gate armed (volatile Session\Enable=1)'
+} else { L 'no session gate (-NoSessionGate)' }
 
 # 2. restore at next boot
 $ps = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"

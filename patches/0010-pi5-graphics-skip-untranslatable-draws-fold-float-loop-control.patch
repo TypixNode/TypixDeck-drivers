@@ -1,0 +1,281 @@
+From 21895303bf8c87e1d4faeb5ffff572ac96155d1a Mon Sep 17 00:00:00 2001
+From: TypixDeck <typixdeck@users.noreply.local>
+Date: Tue, 1 Dec 2026 10:32:52 -0400
+Subject: [PATCH 2/2] pi5-graphics: skip untranslatable draws instead of
+ removing the device; fold float loop control; INF 0.1.0.1166
+
+Root cause of the black DPI panel: the Windows DWM blur pixel shader
+(hash c0a3870d) has a float loop counter (for(float i=0;i<n;i++), n =
+itof of a constant-buffer integer). The DXBC->QPU compiler only folded
+integer ops, so the breakc condition was not constant, the draw threw
+DXGI_DDI_ERR_UNSUPPORTED, the D3D11 runtime removed the device (bad UMD
+error, event 1820) and DWM recreated it ~60 times/s without presenting.
+
+- shader.cpp: exact folding of itof/utof (also of integer constant-buffer
+  words), ftoi/ftou, float add/sub/mul and ordered compares when both
+  operands are code literals holding integral floats below 2^24. Offline:
+  c0a3870d now compiles for n=0..33 with 2n texture lookups.
+- umd.cpp: a draw that cannot be translated (DXGI_DDI_ERR_UNSUPPORTED,
+  including the kernel packet validation, now also run in Release) is
+  skipped and counted, never reported through pfnSetErrorCb. Removed the
+  debug-only skip-unsupported-draws flag file.
+- Skip statistics reach the KMD via a 16-byte escape (Pi5SkipReport) and are
+  exposed in PI5_DDI_STATUS (Calls[13], Reserved[0..5] = shader hashes).
+---
+ pi5-graphics/display/pi5-display-abi.h |  3 +-
+ pi5-graphics/kmd/display.inc           |  7 +++++
+ pi5-graphics/kmd/driver.cpp            |  1 +
+ pi5-graphics/native/abi.h              |  7 +++++
+ pi5-graphics/native/shader.cpp         | 41 ++++++++++++++++++++++++++
+ pi5-graphics/native/umd.cpp            | 36 +++++++++++++---------
+ pi5-graphics/native/umd.h              |  3 ++
+ pi5-graphics/pi5graphics.inf           |  2 +-
+ 8 files changed, 84 insertions(+), 16 deletions(-)
+
+diff --git a/pi5-graphics/display/pi5-display-abi.h b/pi5-graphics/display/pi5-display-abi.h
+index 1f6b3e4..9e0fbfe 100644
+--- a/pi5-graphics/display/pi5-display-abi.h
++++ b/pi5-graphics/display/pi5-display-abi.h
+@@ -90,7 +90,8 @@ struct PI5_NATIVE_STATUS {
+ // 0 Present, 1 PresentDisplayOnly (not exported by this full WDDM driver),
+ // 2 SetVidPnSourceAddress, 3 SubmitCommand, 4 Render, 5 CommitVidPn,
+ // 6 CreateDevice, 7 CreateAllocation, 8 ControlInterrupt(enable), 9 ControlInterrupt(disable),
+-// 10 Present returning an error, 11 SetVidPnSourceAddress returning an error, 12 Escape.
++// 10 Present returning an error, 11 SetVidPnSourceAddress returning an error, 12 Escape,
++// 13 draws skipped by the UMD (Pi5SkipReport); Reserved[0..5] = distinct skipped shader hashes.
+ #define PI5_DDI_QUERY_MAGIC 0x50354444u
+ struct PI5_DDI_STATUS {
+     uint32_t Magic,Version;
+diff --git a/pi5-graphics/kmd/display.inc b/pi5-graphics/kmd/display.inc
+index 797bbf7..b309f5e 100644
+--- a/pi5-graphics/kmd/display.inc
++++ b/pi5-graphics/kmd/display.inc
+@@ -150,12 +150,19 @@ static NTSTATUS APIENTRY SourceAddressImpl(HANDLE adapter,const DXGKARG_SETVIDPN
+ }
+ static NTSTATUS APIENTRY FullEscape(HANDLE adapter,const DXGKARG_ESCAPE*e){
+     PI5_COUNT(12);
++    if(e->pPrivateDriverData&&e->PrivateDriverDataSize==sizeof(Pi5SkipReport)&&static_cast<const Pi5SkipReport*>(e->pPrivateDriverData)->Magic==PI5_SKIP_REPORT_MAGIC){
++        Pi5SkipReport r=*static_cast<const Pi5SkipReport*>(e->pPrivateDriverData);
++        if(r.Count<=0x10000)InterlockedAdd(&ddiCalls[13],static_cast<LONG>(r.Count));
++        for(auto&slot:skipHashes){LONG prior=InterlockedCompareExchange(&slot,static_cast<LONG>(r.Hash),0);if(prior==0||prior==static_cast<LONG>(r.Hash))break;}
++        return STATUS_SUCCESS;
++    }
+     if(e->pPrivateDriverData&&e->PrivateDriverDataSize==sizeof(PI5_DDI_STATUS)&&static_cast<PI5_DDI_STATUS*>(e->pPrivateDriverData)->Magic==PI5_DDI_QUERY_MAGIC){
+         auto p=static_cast<PI5_DDI_STATUS*>(e->pPrivateDriverData);auto a=static_cast<Adapter*>(adapter);
+         RtlZeroMemory(p,sizeof(*p));p->Magic=PI5_DDI_QUERY_MAGIC;p->Version=1;
+         for(UINT i=0;i<RTL_NUMBER_OF(p->Calls);++i)p->Calls[i]=static_cast<ULONG>(ddiCalls[i]);
+         p->LastSourceAddress=static_cast<ULONGLONG>(InterlockedCompareExchange64(&ddiLastSource,0,0));p->LastSourceId=static_cast<ULONG>(ddiLastSourceId);p->LastSourceFlags=static_cast<ULONG>(ddiLastSourceFlags);
+         p->JobsSubmitted=static_cast<ULONG>(a->submitted);p->JobsCompleted=static_cast<ULONG>(a->completed);p->Fault=static_cast<ULONG>(a->fault);p->OnceConsumed=static_cast<ULONG>(onceConsumed);
++        for(UINT i=0;i<RTL_NUMBER_OF(skipHashes);++i)p->Reserved[i]=static_cast<ULONG>(skipHashes[i]);
+         return STATUS_SUCCESS;
+     }
+     if(e->PrivateDriverDataSize==sizeof(Pi5SchedulerStatus))return SchedulerEscape(adapter,e);
+diff --git a/pi5-graphics/kmd/driver.cpp b/pi5-graphics/kmd/driver.cpp
+index 35e8658..a750801 100644
+--- a/pi5-graphics/kmd/driver.cpp
++++ b/pi5-graphics/kmd/driver.cpp
+@@ -23,6 +23,7 @@ struct Submission {Dma dma;ULONG fence,start,end,flags;};
+ static volatile LONG ddiCalls[16];
+ static volatile LONG64 ddiLastSource;
+ static volatile LONG ddiLastSourceId,ddiLastSourceFlags,onceConsumed;
++static volatile LONG skipHashes[6];
+ #define PI5_COUNT(i) InterlockedIncrement(&ddiCalls[i])
+ 
+ struct Adapter {
+diff --git a/pi5-graphics/native/abi.h b/pi5-graphics/native/abi.h
+index 61c723a..86b4aac 100644
+--- a/pi5-graphics/native/abi.h
++++ b/pi5-graphics/native/abi.h
+@@ -139,3 +139,10 @@ static_assert(sizeof(Pi5AdapterInfo)==16 && sizeof(Pi5AllocationInfo)==56 && siz
+ struct Pi5BatchEntry {uint32_t Offset,Bytes,Count,Reserved,References[PI5_MAX_ALLOCATIONS];};
+ struct Pi5BatchCommand {Pi5CommandHeader Header;uint32_t Count,Reserved[3];Pi5BatchEntry Entries[PI5_MAX_BATCH_DRAWS];};
+ static_assert(sizeof(Pi5BatchEntry)==40&&sizeof(Pi5BatchCommand)==1312,"batch ABI layout");
++
++// TypixDeck: UMD -> KMD report of draws skipped because the driver cannot
++// translate them (escape, 16 bytes). Count = skips since the previous report,
++// Hash = FNV-1a of the DXBC tokens of the program that could not be used.
++#define PI5_SKIP_REPORT_MAGIC 0x5035534bu
++struct Pi5SkipReport { uint32_t Magic,Version,Count,Hash; };
++static_assert(sizeof(Pi5SkipReport)==16,"skip report ABI layout");
+diff --git a/pi5-graphics/native/shader.cpp b/pi5-graphics/native/shader.cpp
+index 0c7d48d..43f1c81 100644
+--- a/pi5-graphics/native/shader.cpp
++++ b/pi5-graphics/native/shader.cpp
+@@ -2,6 +2,7 @@
+ #include "abi.h"
+ #include "qpu-alu.h"
+ #include <algorithm>
++#include <cmath>
+ #include <array>
+ #include <cstring>
+ #include <limits>
+@@ -129,6 +130,31 @@ class Compiler {
+         if(!found)specialized.push_back(u);
+         const auto&buffer=(*constants)[u.slot];return u.value<buffer.size()?buffer[u.value]:0;
+     }
++    bool PureLiteral(uint32_t id) const {return id<nodes.size()&&nodes[id].op==Op::Uniform&&nodes[id].uniform.kind==UniformKind::Literal;}
++    static bool ExactIntegralFloat(uint32_t bits,float&f){memcpy(&f,&bits,4);return std::isfinite(f)&&f==std::trunc(f)&&std::fabs(f)<16777216.0f;}
++    static uint32_t FloatBits(float f){uint32_t bits;memcpy(&bits,&f,4);return bits;}
++    uint32_t FoldExactFloat(Op op,uint32_t a,uint32_t b){
++        // Integer-to-float conversion may also consume a constant-buffer word:
++        // that word is an integer (a loop count), so specializing on it is the
++        // same contract as the integer folding below.
++        if((op==Op::Itof||op==Op::Utof)&&IsLiteral(a)){
++            uint32_t x=Value(a);
++            if(op==Op::Itof){int32_t v=static_cast<int32_t>(x);if(v>-16777216&&v<16777216)return Literal(FloatBits(static_cast<float>(v)));return Missing;}
++            if(x<16777216u)return Literal(FloatBits(static_cast<float>(x)));return Missing;
++        }
++        if(!PureLiteral(a)||!PureLiteral(b))return Missing;
++        uint32_t x=nodes[a].uniform.value,y=nodes[b].uniform.value;float fx=0,fy=0;
++        switch(op){
++        case Op::Ftoi:if(ExactIntegralFloat(x,fx))return Literal(static_cast<uint32_t>(static_cast<int32_t>(fx)));return Missing;
++        case Op::Ftou:if(ExactIntegralFloat(x,fx)&&fx>=0)return Literal(static_cast<uint32_t>(fx));return Missing;
++        case Op::Add:case Op::Sub:case Op::Mul:{
++            if(!ExactIntegralFloat(x,fx)||!ExactIntegralFloat(y,fy))return Missing;
++            double r=op==Op::Add?double(fx)+fy:op==Op::Sub?double(fx)-fy:double(fx)*fy;
++            if(std::fabs(r)>=16777216.0)return Missing;
++            return Literal(FloatBits(static_cast<float>(r)));}
++        default:return Missing;
++        }
++    }
+     uint32_t Binary(Op op, uint32_t a, uint32_t b,bool fold=true) {
+         Need(a < nodes.size() && b < nodes.size(),"read of undefined shader value");
+         // A float subtraction consumes the sign modifier directly, without
+@@ -141,6 +167,16 @@ class Compiler {
+             uint32_t x=Negated(a),y=Negated(b);
+             if(y!=Missing){op=Op::Sub;b=y;}else if(x!=Missing){op=Op::Sub;a=b;b=x;}
+         }
++        // Exact float folding for loop control (TypixDeck): only when BOTH
++        // operands are code literals (never constant-buffer words, so float
++        // uniforms stay out of the specialization key) and every value is an
++        // integral float below 2^24, where IEEE single arithmetic and the
++        // int<->float conversions are exact. This resolves HLSL loops whose
++        // counter is a float (e.g. "for(float i=0;i<n;i++)" with n = itof of a
++        // folded integer), as in the Windows DWM blur pixel shader.
++        if(fold){
++            uint32_t folded=FoldExactFloat(op,a,b);if(folded!=Missing)return folded;
++        }
+         // Integer folding resolves loop counters and constant-table indices.
+         // Float arithmetic stays on the QPU with its existing rounding rules.
+         if(fold&&IsLiteral(a)&&IsLiteral(b)){
+@@ -197,6 +233,11 @@ class Compiler {
+     uint32_t Ult(uint32_t a,uint32_t b){if(IsLiteral(a)&&IsLiteral(b))return Literal(Value(a)<Value(b)?UINT32_MAX:0);return Mask(Binary(Op::Ult,a,b));}
+     uint32_t Ieq(uint32_t a,uint32_t b){if(IsLiteral(a)&&IsLiteral(b))return Literal(Value(a)==Value(b)?UINT32_MAX:0);return Mask(Binary(Op::Ieq,a,b));}
+     uint32_t FloatCompare(Op op,uint32_t a,uint32_t b){
++        // Exact compare of two code-literal floats (loop control, see FoldExactFloat).
++        if(PureLiteral(a)&&PureLiteral(b)&&(op==Op::Flt||op==Op::Fge||op==Op::Feq||op==Op::Fne)){
++            float fx,fy;uint32_t x=nodes[a].uniform.value,y=nodes[b].uniform.value;memcpy(&fx,&x,4);memcpy(&fy,&y,4);
++            if(std::isfinite(fx)&&std::isfinite(fy)){bool r=op==Op::Flt?fx<fy:op==Op::Fge?fx>=fy:op==Op::Feq?fx==fy:fx!=fy;return Literal(r?UINT32_MAX:0);}
++        }
+         // Compare with a negated copy using the same signed-zero boundary.
+         auto Negated=[&](uint32_t id){const auto&n=nodes[id];if(n.op!=Op::Xor)return Missing;
+             for(unsigned i=0;i<2;++i){uint32_t v=i?n.a:n.b;
+diff --git a/pi5-graphics/native/umd.cpp b/pi5-graphics/native/umd.cpp
+index c4537ad..322cb83 100644
+--- a/pi5-graphics/native/umd.cpp
++++ b/pi5-graphics/native/umd.cpp
+@@ -52,16 +52,6 @@ static void LogMessage(bool critical,const char*format,va_list args){
+ }
+ static void Log(const char*format,...){va_list args;va_start(args,format);LogMessage(false,format,args);va_end(args);}
+ static void LogCritical(const char*format,...){va_list args;va_start(args,format);LogMessage(true,format,args);va_end(args);}
+-// DEBUG diagnostic: with this flag file present, unsupported draws are logged
+-// and skipped instead of failing the device, so one compositor run lists every gap.
+-static bool SkipUnsupportedDraws(){
+-#ifdef _DEBUG
+-    static const bool skip=GetFileAttributesW(L"C:\\ProgramData\\Pi5GraphicsDiagnostics\\skip-unsupported-draws")!=INVALID_FILE_ATTRIBUTES;
+-    return skip;
+-#else
+-    return false;
+-#endif
+-}
+ struct ErrorCode {HRESULT hr;};
+ static void CaptureShader(const UINT*code,UINT words,ShaderStage stage){
+ #ifdef _DEBUG
+@@ -590,10 +580,11 @@ static void DrawVertices(Device*d,const std::vector<UINT>&order,UINT instances,U
+         c.Pipeline.Flags|=PI5_PIPELINE_COVERAGE;memcpy(c.Pipeline.Coverage,bounds,sizeof(bounds));
+     }
+     Require(packet.size()<=PI5_UMD_COMMAND_BYTES);c.Header.Bytes=static_cast<UINT>(packet.size());memcpy(packet.data(),&c,sizeof(c));
+-#ifdef _DEBUG
+-    // Run the kernel's structural validation first so a rejected draw names its interface.
++    // Run the kernel's structural validation first: a packet the kernel would
++    // reject must become a skipped draw here, not a failed DMA submission.
+     Pi5AllocationInfo infos[PI5_MAX_ALLOCATIONS]={};for(UINT i=0;i<resourceCount;++i)infos[i]=resources[i]->info;
+     if(!ValidateCommand(packet.data(),c.Header.Bytes,infos,resourceCount)){
++#ifdef _DEBUG
+         LogCritical("Pi5D3D invalid draw bytes=%u allocations=%u vertices=%u stride=%u components=%u varyings=%u noperspective=%x flat=%x bindings=%u viewport=%g,%g,%g,%g,%g,%g\n",
+             c.Header.Bytes,resourceCount,c.VertexCount,c.VertexStride,c.VertexComponents,c.VaryingScalars,c.NonPerspectiveMask,c.FlatMask,c.BindingCount,c.Viewport[0],c.Viewport[1],c.Viewport[2],c.Viewport[3],c.Viewport[4],c.Viewport[5]);
+         for(UINT i=0;i<resourceCount;++i)LogCritical("  allocation %u dim=%u %ux%u pitch=%u format=%u levels=%u bytes=%u bind=%x misc=%x\n",i,infos[i].Dimension,infos[i].Width,infos[i].Height,infos[i].Pitch,infos[i].Format,infos[i].Levels,infos[i].Bytes,infos[i].BindFlags,infos[i].MiscFlags);
+@@ -602,9 +593,9 @@ static void DrawVertices(Device*d,const std::vector<UINT>&order,UINT instances,U
+         for(UINT i=0;i<3;++i){const auto&p=*programs[i];uint32_t registers=0;
+             bool valid=ValidateProgram(reinterpret_cast<const uint64_t*>(packet.data()+p.CodeOffset),p.CodeCount,reinterpret_cast<const uint32_t*>(packet.data()+p.UniformOffset),p.UniformCount,DrawProgramRules(c,i),nullptr,&registers);
+             LogCritical("  program %u code=%u uniforms=%u constants=%u valid=%u registers=%08x\n",i,p.CodeCount,p.UniformCount,p.ConstantWords,valid,registers);}
++#endif
+         throw ErrorCode{DXGI_DDI_ERR_UNSUPPORTED};
+     }
+-#endif
+     d->Submit(packet.data(),c.Header.Bytes,resources,resourceCount);
+ }
+ static void DrawBody(D3D10DDI_HDEVICE h,UINT count,UINT first,bool indexed,INT base,UINT instances,UINT firstInstance){auto d=Get(h);
+@@ -629,6 +620,22 @@ static void DrawBody(D3D10DDI_HDEVICE h,UINT count,UINT first,bool indexed,INT b
+         }
+     }
+ }
++// A draw this driver cannot translate (shader feature, resource limit, kernel
++// validation) is skipped and counted instead of failing the device: any failure
++// HRESULT reported through pfnSetErrorCb makes the D3D11 runtime remove the
++// device ("bad UMD error"), and DWM then recreates it forever without ever
++// presenting. A missing effect is better than a black screen.
++static void SkipDraw(Device*d){
++    Program*p=d->ps&&!d->ps->compiled?d->ps:d->vs&&!d->vs->compiled?d->vs:d->ps;
++    uint32_t hash=2166136261u;if(p)for(auto word:p->tokens)hash=(hash^word)*16777619u;
++    ++d->skippedDraws;++d->skippedPending;
++    bool fresh=true;for(auto seen:d->skippedHashes)if(seen==hash){fresh=false;break;}
++    if(fresh)for(auto&seen:d->skippedHashes)if(!seen){seen=hash;break;}
++    if((!fresh&&d->skippedPending<256)||!d->kernel.pfnEscapeCb)return;
++    Pi5SkipReport report={PI5_SKIP_REPORT_MAGIC,1,d->skippedPending,hash};
++    D3DDDICB_ESCAPE e={};e.pPrivateDriverData=&report;e.PrivateDriverDataSize=sizeof(report);
++    if(SUCCEEDED(d->kernel.pfnEscapeCb(d->runtime.handle,&e)))d->skippedPending=0;
++}
+ static void DrawCommon(D3D10DDI_HDEVICE h,UINT count,UINT first,bool indexed,INT base,UINT instances,UINT firstInstance){Guard(Get(h),"Draw",[&]{
+     try{DrawBody(h,count,first,indexed,base,instances,firstInstance);}
+     catch(const ErrorCode&e){
+@@ -637,7 +644,8 @@ static void DrawCommon(D3D10DDI_HDEVICE h,UINT count,UINT first,bool indexed,INT
+         for(auto program:{d->vs,d->ps})if(program){uint32_t hash=2166136261u;for(auto word:program->tokens)hash=(hash^word)*16777619u;
+             LogCritical("Pi5D3D active shader stage=%u hash=%08x compiled=%u inputs=%x,%x,%x,%x,%x,%x,%x,%x\n",unsigned(program->stage),hash,program->compiled,program->first.inputs[0],program->first.inputs[1],program->first.inputs[2],program->first.inputs[3],program->first.inputs[4],program->first.inputs[5],program->first.inputs[6],program->first.inputs[7]);}
+ #endif
+-        if(e.hr!=DXGI_DDI_ERR_UNSUPPORTED||!SkipUnsupportedDraws())throw;LogCritical("Pi5D3D skipped unsupported draw\n");}
++        if(e.hr!=DXGI_DDI_ERR_UNSUPPORTED)throw;
++        SkipDraw(Get(h));LogCritical("Pi5D3D skipped unsupported draw\n");}
+ });}
+ static void APIENTRY Draw(D3D10DDI_HDEVICE h,UINT count,UINT first){DrawCommon(h,count,first,false,0,1,0);}
+ static void APIENTRY DrawIndexed(D3D10DDI_HDEVICE h,UINT count,UINT first,INT base){DrawCommon(h,count,first,true,base,1,0);}
+diff --git a/pi5-graphics/native/umd.h b/pi5-graphics/native/umd.h
+index d7f5b2f..6c85658 100644
+--- a/pi5-graphics/native/umd.h
++++ b/pi5-graphics/native/umd.h
+@@ -47,6 +47,9 @@ struct Device {
+     D3DDDICB_CREATECONTEXT context={};
+     HRESULT failure=S_OK;
+     bool nativeDisplay=false;
++    // Draws skipped instead of failing the device (see SkipDraw in umd.cpp).
++    UINT skippedDraws=0,skippedPending=0;
++    std::array<uint32_t,8> skippedHashes={};
+     Program *vs=nullptr,*ps=nullptr;
+     Resource *constants[2][14]={};
+     VertexBinding vertices[32];
+diff --git a/pi5-graphics/pi5graphics.inf b/pi5-graphics/pi5graphics.inf
+index 57917ea..8b2013a 100644
+--- a/pi5-graphics/pi5graphics.inf
++++ b/pi5-graphics/pi5graphics.inf
+@@ -3,7 +3,7 @@ Signature="$WINDOWS NT$"
+ Class=Display
+ ClassGuid={4d36e968-e325-11ce-bfc1-08002be10318}
+ Provider=%Provider%
+-DriverVer=12/01/2026,0.1.0.1165
++DriverVer=12/01/2026,0.1.0.1166
+ CatalogFile=pi5graphics.cat
+ PnpLockdown=1
+ [Manufacturer]
+-- 
+2.54.0 (Apple Git-157)
+
