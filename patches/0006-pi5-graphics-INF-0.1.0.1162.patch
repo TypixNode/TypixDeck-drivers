@@ -1,0 +1,25 @@
+From ab73a112297a73c387cf68bdd3f13426b6bb3ee5 Mon Sep 17 00:00:00 2001
+From: TypixDeck <typixdeck@users.noreply.local>
+Date: Tue, 1 Dec 2026 07:35:40 -0400
+Subject: [PATCH] pi5-graphics: INF 0.1.0.1162 (bring-up rebuild)
+
+---
+ pi5-graphics/pi5graphics.inf | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/pi5-graphics/pi5graphics.inf b/pi5-graphics/pi5graphics.inf
+index ee77f6a..f6bad97 100644
+--- a/pi5-graphics/pi5graphics.inf
++++ b/pi5-graphics/pi5graphics.inf
+@@ -3,7 +3,7 @@ Signature="$WINDOWS NT$"
+ Class=Display
+ ClassGuid={4d36e968-e325-11ce-bfc1-08002be10318}
+ Provider=%Provider%
+-DriverVer=12/01/2026,0.1.0.1161
++DriverVer=12/01/2026,0.1.0.1162
+ CatalogFile=pi5graphics.cat
+ PnpLockdown=1
+ [Manufacturer]
+-- 
+2.54.0 (Apple Git-157)
+

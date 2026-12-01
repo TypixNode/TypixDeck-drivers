@@ -1,0 +1,146 @@
+From 2d5ee9a9ff933d16f5f4f44ab26635b9c66db0e8 Mon Sep 17 00:00:00 2001
+From: TypixDeck <typixdeck@users.noreply.local>
+Date: Tue, 1 Dec 2026 05:24:26 -0400
+Subject: [PATCH 2/3] pi5-graphics: DPI segment placement, vblank fan-out,
+ bring-up boot gate
+
+AddDevice refuses the adapter unless BootGate=0, EnableAtBoot=1 or the
+volatile Parameters\Session key has Enable=1 (gone after any reboot), and
+reads the Rp1Dpi* parameters. Start keeps the WDDM segment below
+Rp1DpiDmaLimitMB when the RP1 DPI DMA is found running. DMA-completion flip
+publication, ISR and DPC now include the DPI output. Untested on hardware.
+---
+ pi5-graphics/kmd/driver.cpp | 81 +++++++++++++++++++++++++++++++++++--
+ 1 file changed, 77 insertions(+), 4 deletions(-)
+
+diff --git a/pi5-graphics/kmd/driver.cpp b/pi5-graphics/kmd/driver.cpp
+index 6e824c8..5377fe1 100644
+--- a/pi5-graphics/kmd/driver.cpp
++++ b/pi5-graphics/kmd/driver.cpp
+@@ -193,7 +193,7 @@ static NTSTATUS StartHotplug(Adapter *a){
+ struct Notice {Adapter *adapter;DXGKARGCB_NOTIFY_INTERRUPT_DATA data;};
+ static BOOLEAN Notify(PVOID data){auto n=static_cast<Notice*>(data);
+ #ifdef PI5_FULL_DISPLAY
+-    if(n->data.InterruptType==DXGK_INTERRUPT_DMA_COMPLETED)for(UINT i=0;i<MAX_VIEWS;++i)n->adapter->display->Native(i).PublishPendingFlip();
++    if(n->data.InterruptType==DXGK_INTERRUPT_DMA_COMPLETED)for(UINT i=0;i<MAX_CHILDREN;++i)n->adapter->display->Native(i).PublishPendingFlip();
+ #endif
+     n->adapter->dxgk.DxgkCbNotifyInterrupt(n->adapter->dxgk.DeviceHandle,&n->data);
+     if(n->data.InterruptType==DXGK_INTERRUPT_DMA_COMPLETED)InterlockedExchange(&n->adapter->completed,static_cast<LONG>(n->data.DmaCompleted.SubmissionFenceId));
+@@ -323,9 +323,70 @@ static VOID Worker(PVOID context){
+ #endif
+     PsTerminateSystemThread(STATUS_SUCCESS);
+ }
+-static NTSTATUS APIENTRY Add(DEVICE_OBJECT*pdo,PVOID *out){auto a=static_cast<Adapter*>(Allocate(sizeof(Adapter)));if(!a)return STATUS_INSUFFICIENT_RESOURCES;KeInitializeSpinLock(&a->lock);KeInitializeMutex(&a->gpuLock,0);KeInitializeEvent(&a->wake,SynchronizationEvent,FALSE);KeInitializeEvent(&a->idle,NotificationEvent,TRUE);UNREFERENCED_PARAMETER(pdo);
+ #ifdef PI5_FULL_DISPLAY
+-    PVOID display=nullptr;NTSTATUS status=BddDdiAddDevice(pdo,&display);if(status!=STATUS_SUCCESS){Free(a);return status;}a->display=static_cast<BASIC_DISPLAY_DRIVER*>(display);a->display->m_Native.FullWddm();KeInitializeMutex(&a->primaryLock,0);a->primary.offset=MAXULONGLONG;KeInitializeDpc(&a->displayWake,DisplayWake,a);
++// TypixDeck bring-up controls, read from the service key's Parameters at
++// AddDevice. The boot gate makes a crashing or dark build recover by itself:
++// with BootGate=1 (INF default) the adapter is refused unless the VOLATILE key
++// Parameters\Session has Enable=1 (gone after any reboot) or EnableAtBoot=1.
++static WCHAR servicePathBuffer[256];
++static UNICODE_STRING servicePath;
++static HANDLE OpenServiceKey(PCWSTR relative,ACCESS_MASK access=KEY_READ){
++    if(!servicePath.Length)return nullptr;
++    WCHAR buffer[320];UNICODE_STRING path={0,sizeof(buffer),buffer};
++    if(!NT_SUCCESS(RtlAppendUnicodeStringToString(&path,&servicePath))||!NT_SUCCESS(RtlAppendUnicodeToString(&path,relative)))return nullptr;
++    OBJECT_ATTRIBUTES attrs;InitializeObjectAttributes(&attrs,&path,OBJ_KERNEL_HANDLE|OBJ_CASE_INSENSITIVE,nullptr,nullptr);
++    HANDLE key=nullptr;return NT_SUCCESS(ZwOpenKey(&key,access,&attrs))?key:nullptr;
++}
++static ULONG QueryParameter(HANDLE key,PCWSTR name,ULONG defaultValue){
++    if(!key)return defaultValue;
++    UNICODE_STRING value;RtlInitUnicodeString(&value,name);
++    alignas(8) UCHAR buffer[FIELD_OFFSET(KEY_VALUE_PARTIAL_INFORMATION,Data)+sizeof(ULONG)]={};ULONG bytes=0,result=defaultValue;
++    auto info=reinterpret_cast<KEY_VALUE_PARTIAL_INFORMATION*>(buffer);
++    if(NT_SUCCESS(ZwQueryValueKey(key,&value,KeyValuePartialInformation,buffer,sizeof(buffer),&bytes))&&info->Type==REG_DWORD&&info->DataLength==sizeof(ULONG))
++        RtlCopyMemory(&result,info->Data,sizeof(result));
++    return result;
++}
++static BOOLEAN KeyIsVolatile(HANDLE key){
++    // A non-volatile child cannot be created under a volatile key.
++    UNICODE_STRING name=RTL_CONSTANT_STRING(L"VolatileProbe");OBJECT_ATTRIBUTES attrs;
++    InitializeObjectAttributes(&attrs,&name,OBJ_KERNEL_HANDLE|OBJ_CASE_INSENSITIVE,key,nullptr);
++    HANDLE probe=nullptr;NTSTATUS status=ZwCreateKey(&probe,KEY_ALL_ACCESS,&attrs,0,nullptr,REG_OPTION_NON_VOLATILE,nullptr);
++    if(status==STATUS_CHILD_MUST_BE_VOLATILE)return TRUE;
++    if(NT_SUCCESS(status)){(void)ZwDeleteKey(probe);ZwClose(probe);}
++    return FALSE;
++}
++static BOOLEAN ReadBringUpParameters(PI5_RP1_DPI_CONFIG *dpi){
++    HANDLE parameters=OpenServiceKey(L"\\Parameters");
++    ULONG gate=QueryParameter(parameters,L"BootGate",1),atBoot=QueryParameter(parameters,L"EnableAtBoot",0),session=0;
++    dpi->Enabled=QueryParameter(parameters,L"Rp1Dpi",1);
++    dpi->PollMicroseconds=QueryParameter(parameters,L"Rp1DpiPollUs",2000);
++    dpi->MaskHvsIrq=QueryParameter(parameters,L"Rp1DpiMaskHvsIrq",1);
++    dpi->FallbackClockKhz=QueryParameter(parameters,L"Rp1DpiClockKhz",53000);
++    dpi->Blanking=QueryParameter(parameters,L"Rp1DpiBlank",1);
++    dpi->Bar1=(ULONGLONG(QueryParameter(parameters,L"Rp1Bar1High",0x1f))<<32)|QueryParameter(parameters,L"Rp1Bar1Low",0);
++    ULONG limitMb=QueryParameter(parameters,L"Rp1DpiDmaLimitMB",3072);if(limitMb<256)limitMb=256;
++    dpi->DmaLimit=(ULONGLONG(limitMb)<<20)-1;
++    if(parameters){
++        HANDLE key=OpenServiceKey(L"\\Parameters\\Session",KEY_READ|KEY_CREATE_SUB_KEY);
++        if(key){if(QueryParameter(key,L"Enable",0)==1&&KeyIsVolatile(key))session=1;ZwClose(key);}
++        ZwClose(parameters);
++    }
++    BOOLEAN open=!gate||atBoot==1||session;
++    ULONG record[4]={gate,atBoot,session,open};
++    UNICODE_STRING path=RTL_CONSTANT_STRING(L"\\Registry\\Machine\\HARDWARE\\Pi5DisplayDiagnostics"),name=RTL_CONSTANT_STRING(L"Gate");
++    OBJECT_ATTRIBUTES attrs;InitializeObjectAttributes(&attrs,&path,OBJ_KERNEL_HANDLE|OBJ_CASE_INSENSITIVE,nullptr,nullptr);HANDLE diag;
++    if(NT_SUCCESS(ZwCreateKey(&diag,KEY_SET_VALUE,&attrs,0,nullptr,REG_OPTION_VOLATILE,nullptr))){(void)ZwSetValueKey(diag,&name,0,REG_BINARY,record,sizeof(record));ZwClose(diag);}
++    return open;
++}
++#endif
++static NTSTATUS APIENTRY Add(DEVICE_OBJECT*pdo,PVOID *out){
++#ifdef PI5_FULL_DISPLAY
++    PI5_RP1_DPI_CONFIG dpiConfig={};
++    if(!ReadBringUpParameters(&dpiConfig))return Pi5Trace(170,STATUS_NOT_SUPPORTED);
++#endif
++    auto a=static_cast<Adapter*>(Allocate(sizeof(Adapter)));if(!a)return STATUS_INSUFFICIENT_RESOURCES;KeInitializeSpinLock(&a->lock);KeInitializeMutex(&a->gpuLock,0);KeInitializeEvent(&a->wake,SynchronizationEvent,FALSE);KeInitializeEvent(&a->idle,NotificationEvent,TRUE);UNREFERENCED_PARAMETER(pdo);
++#ifdef PI5_FULL_DISPLAY
++    PVOID display=nullptr;NTSTATUS status=BddDdiAddDevice(pdo,&display);if(status!=STATUS_SUCCESS){Free(a);return status;}a->display=static_cast<BASIC_DISPLAY_DRIVER*>(display);a->display->m_Native.FullWddm();a->display->m_Rp1DpiConfig=dpiConfig;KeInitializeMutex(&a->primaryLock,0);a->primary.offset=MAXULONGLONG;KeInitializeDpc(&a->displayWake,DisplayWake,a);
+ #endif
+ #ifdef PI5_FULL_DISPLAY
+     a->gpu.opaqueLoads=ConsumeFlipTrial(L"OpaqueLoads",TRUE);a->mmioFlips=ConsumeFlipTrial(L"MmioFlips",TRUE);a->asyncFlips=ConsumeFlipTrial(L"AsyncFlips");Pi5Trace(85,STATUS_SUCCESS,a->asyncFlips,a->mmioFlips);
+@@ -348,6 +409,13 @@ static NTSTATUS APIENTRY Start(PVOID context,DXGK_START_INFO*startInfo,DXGKRNL_I
+     PHYSICAL_ADDRESS low={},high,boundary={};high.QuadPart=MAXLONGLONG;
+ #ifdef PI5_FULL_DISPLAY
+     if(a->mmioFlips)high.QuadPart=0x9ffffffffull;
++    {
++        // When firmware is scanning out on the RP1 DPI panel, keep the WDDM
++        // segment (the direct-scanout primaries) inside RP1's proven DMA reach.
++        const auto&dpi=a->display->m_Rp1DpiConfig;PHYSICAL_ADDRESS scanout={};
++        if(dpi.Enabled&&PI5_RP1_DPI::Probe(dpi,&scanout)&&static_cast<ULONGLONG>(high.QuadPart)>dpi.DmaLimit){
++            high.QuadPart=static_cast<LONGLONG>(dpi.DmaLimit);Pi5Trace(171,STATUS_SUCCESS,scanout.LowPart,static_cast<ULONG>(dpi.DmaLimit>>20));}
++    }
+ #endif
+     for(ULONG bytes=256*1024*1024;bytes>=64*1024*1024;bytes/=2){a->memory=static_cast<PUCHAR>(MmAllocateContiguousMemorySpecifyCache(bytes,low,high,boundary,MmWriteCombined));if(a->memory){a->memoryBytes=bytes;break;}}
+     if(!a->memory)return Pi5Trace(2,STATUS_INSUFFICIENT_RESOURCES);for(SIZE_T i=0;i<a->memoryBytes/4;++i)reinterpret_cast<volatile ULONG*>(a->memory)[i]=0;a->physical=MmGetPhysicalAddress(a->memory);
+@@ -413,7 +481,7 @@ static VOID APIENTRY Unload(){
+ }
+ static BOOLEAN APIENTRY Interrupt(PVOID context,ULONG){UNREFERENCED_PARAMETER(context);
+ #ifdef PI5_FULL_DISPLAY
+-    auto display=static_cast<Adapter*>(context)->display;BOOLEAN first=display->m_Native.Interrupt(),second=display->m_Secondary.Interrupt();return first||second;
++    auto display=static_cast<Adapter*>(context)->display;BOOLEAN first=display->m_Native.Interrupt(),second=display->m_Secondary.Interrupt(),third=display->m_Dpi.Interrupt();return first||second||third;
+ #else
+     return FALSE;
+ #endif
+@@ -422,6 +490,7 @@ static VOID APIENTRY Dpc(PVOID context){auto a=static_cast<Adapter*>(context);
+ #ifdef PI5_FULL_DISPLAY
+     a->display->m_Native.RefreshDpc();
+     a->display->m_Secondary.RefreshDpc();
++    a->display->m_Dpi.RefreshDpc();
+ #endif
+     a->dxgk.DxgkCbNotifyDpc(a->dxgk.DeviceHandle);}
+ static VOID APIENTRY ResetDevice(PVOID){}
+@@ -607,6 +676,10 @@ static NTSTATUS APIENTRY SchedulerEscape(HANDLE h,const DXGKARG_ESCAPE*e){
+ #include "display.inc"
+ #endif
+ extern "C" NTSTATUS DriverEntry(DRIVER_OBJECT *driver,UNICODE_STRING *registry){
++#ifdef PI5_FULL_DISPLAY
++    servicePath.Buffer=servicePathBuffer;servicePath.MaximumLength=sizeof(servicePathBuffer);servicePath.Length=0;
++    if(registry&&registry->Length<sizeof(servicePathBuffer))RtlCopyUnicodeString(&servicePath,registry);
++#endif
+     DRIVER_INITIALIZATION_DATA d={};d.Version=DXGKDDI_INTERFACE_VERSION_WIN8;
+     d.DxgkDdiAddDevice=Add;d.DxgkDdiStartDevice=Start;d.DxgkDdiStopDevice=Stop;d.DxgkDdiRemoveDevice=Remove;d.DxgkDdiUnload=Unload;d.DxgkDdiResetDevice=ResetDevice;d.DxgkDdiInterruptRoutine=Interrupt;d.DxgkDdiDpcRoutine=Dpc;d.DxgkDdiSetPowerState=Power;d.DxgkDdiQueryAdapterInfo=Query;
+     d.DxgkDdiCreateDevice=CreateDevice;d.DxgkDdiDestroyDevice=DestroyDevice;d.DxgkDdiCreateContext=CreateContext;d.DxgkDdiDestroyContext=DestroyContext;
+-- 
+2.54.0 (Apple Git-157)
+

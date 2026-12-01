@@ -1,0 +1,1215 @@
+From 6a3439f397fe051bc999fdaf0a840ea5b1c729ad Mon Sep 17 00:00:00 2001
+From: TypixDeck <typixdeck@users.noreply.local>
+Date: Tue, 1 Dec 2026 05:24:26 -0400
+Subject: [PATCH 1/3] pi5-graphics: RP1 DPI panel as a WDDM display target
+
+Adds PI5_RP1_DPI (display/pi5-rp1-dpi.*): adopts the RP1 DPI output that the
+TypixDeck UEFI GOP left running (no clock/pad/timing programming), exposes it
+as target 2 (D3DKMDT_VOT_INTERNAL, always connected) with one fixed mode read
+back from the DPI registers and a synthetic EDID 1.4 ("TypixDeck LCD").
+Present: direct scanout of the linear primary in the WDDM segment by
+rewriting DPI DMA_ADDR (latched at the next frame start); copy mode into two
+private frames below the DMA limit. Vblank and flip retirement are polled
+from DPI IRQ_FLAGS.DMA_READY by a high-resolution timer through
+DxgkCbSynchronizeExecution (no GIC line yet). PI5_DISPLAY_HW forwards to it
+when bound (m_Dpi), so the HVS code paths are unchanged. MAX_CHILDREN = 3;
+target-id bounds in DMM/scanline fixed; HDMI-owned boots still report two
+children. Untested on hardware.
+---
+ pi5-graphics/build.ps1                  |   4 +-
+ pi5-graphics/display/bdd.cxx            |  46 +-
+ pi5-graphics/display/bdd.hxx            |  13 +-
+ pi5-graphics/display/bdd_ddi.cxx        |   2 +-
+ pi5-graphics/display/bdd_dmm.cxx        |   6 +-
+ pi5-graphics/display/pi5-display-hw.cxx |  27 ++
+ pi5-graphics/display/pi5-display-hw.hxx |  33 +-
+ pi5-graphics/display/pi5-rp1-dpi.cxx    | 532 ++++++++++++++++++++++++
+ pi5-graphics/display/pi5-rp1-dpi.hxx    | 127 ++++++
+ pi5-graphics/kmd/display.inc            |   2 +-
+ 10 files changed, 763 insertions(+), 29 deletions(-)
+ create mode 100644 pi5-graphics/display/pi5-rp1-dpi.cxx
+ create mode 100644 pi5-graphics/display/pi5-rp1-dpi.hxx
+
+diff --git a/pi5-graphics/build.ps1 b/pi5-graphics/build.ps1
+index 1bce00d..3713831 100644
+--- a/pi5-graphics/build.ps1
++++ b/pi5-graphics/build.ps1
+@@ -40,9 +40,9 @@ $libraries = '/LIBPATH:"' + $KernelLib + '" ntoskrnl.lib hal.lib BufferOverflowF
+ Push-Location $Work
+ try {
+     Invoke-Compiler ('cl ' + $warnings + ' /std:c++17 /O2 ' + $runtime + ' /EHsc /LD native\umd.cpp native\shader.cpp native\validate.cpp' + $analysis + ' /link /DEBUG /OUT:package\Pi5D3D.dll')
+-    $sources = 'kmd\driver.cpp kmd\gpu.cpp native\encode.cpp native\validate.cpp native\texture.cpp display\bdd.cxx display\bdd_ddi.cxx display\bdd_dmm.cxx display\bdd_util.cxx display\bltfuncs.cxx display\blthw.cxx display\memory.cxx display\pi5-display-hw.cxx'
++    $sources = 'kmd\driver.cpp kmd\gpu.cpp native\encode.cpp native\validate.cpp native\texture.cpp display\bdd.cxx display\bdd_ddi.cxx display\bdd_dmm.cxx display\bdd_util.cxx display\bltfuncs.cxx display\blthw.cxx display\memory.cxx display\pi5-display-hw.cxx display\pi5-rp1-dpi.cxx'
+     Invoke-Compiler ('cl ' + $warnings + ' /std:c++17 ' + $kernelFlags + ' /kernel /GR- ' + $defines + ' ' + $includes + ' /c ' + $sources + $analysis)
+-    $objects = 'driver.obj gpu.obj encode.obj validate.obj texture.obj bdd.obj bdd_ddi.obj bdd_dmm.obj bdd_util.obj bltfuncs.obj blthw.obj memory.obj pi5-display-hw.obj'
++    $objects = 'driver.obj gpu.obj encode.obj validate.obj texture.obj bdd.obj bdd_ddi.obj bdd_dmm.obj bdd_util.obj bltfuncs.obj blthw.obj memory.obj pi5-display-hw.obj pi5-rp1-dpi.obj'
+     Invoke-Compiler ('link /nologo /DRIVER /SUBSYSTEM:NATIVE,10.00 /ENTRY:GsDriverEntry /MACHINE:ARM64 /DEBUG /INCREMENTAL:NO /OUT:package\Pi5Graphics.sys ' + $objects + ' ' + $libraries)
+     $wdfIncludes = '/DKMDF_VERSION_MAJOR=1 /DKMDF_VERSION_MINOR=33 /I"' + $KmdfInclude + '"'
+     $wdfLibraries = '/LIBPATH:"' + $KmdfLib + '" wdfdriverentry.lib wdfldr.lib'
+diff --git a/pi5-graphics/display/bdd.cxx b/pi5-graphics/display/bdd.cxx
+index 48af7e1..832952c 100644
+--- a/pi5-graphics/display/bdd.cxx
++++ b/pi5-graphics/display/bdd.cxx
+@@ -54,6 +54,7 @@ BASIC_DISPLAY_DRIVER::BASIC_DISPLAY_DRIVER(_In_ DEVICE_OBJECT* pPhysicalDeviceOb
+     PAGED_CODE();
+     *((UINT*)&m_Flags) = 0;
+     m_Flags._LastFlag = TRUE;
++    m_Dpi.UseRp1(&m_Rp1Dpi);
+     RtlZeroMemory(&m_DxgkInterface, sizeof(m_DxgkInterface));
+     RtlZeroMemory(&m_StartInfo, sizeof(m_StartInfo));
+     RtlZeroMemory(m_CurrentModes, sizeof(m_CurrentModes));
+@@ -131,6 +132,32 @@ NTSTATUS BASIC_DISPLAY_DRIVER::StartDevice(_In_  DXGK_START_INFO*   pDxgkStartIn
+         m_CurrentModes[0].DispInfo.ColorFormat != D3DDDIFMT_X8R8G8B8)){
+         RecordStart(4,STATUS_NOT_SUPPORTED,&m_CurrentModes[0].DispInfo);return STATUS_NOT_SUPPORTED;
+     }
++    {
++        // TypixDeck: is the firmware console the RP1 DPI panel? Checked before
++        // any HVS access; on such a boot firmware never set up HVS/HDMI, so the
++        // HDMI targets stay disconnected and only the panel is driven.
++        PHYSICAL_ADDRESS dpiScanout={};
++        if(m_Rp1DpiConfig.Enabled&&PI5_RP1_DPI::Probe(m_Rp1DpiConfig,&dpiScanout)&&
++           dpiScanout.QuadPart==m_CurrentModes[0].DispInfo.PhysicAddress.QuadPart){
++            auto& panel=m_CurrentModes[0];
++            Status=m_Rp1Dpi.Start(&m_DeviceInfo,&m_DxgkInterface,&panel.DispInfo,m_Rp1DpiConfig);
++            if(Status!=STATUS_SUCCESS){RecordStart(9,Status,&panel.DispInfo);return Status;}
++            m_PostTarget=PI5_RP1_DPI_TARGET;
++            panel.FrameBuffer.Ptr=PostNative().Framebuffer();
++            panel.DispInfo.PhysicAddress=PostNative().Address();
++            panel.DispInfo.Pitch=PostNative().Stride();
++            panel.Flags.DoNotMapOrUnmap=TRUE;
++            m_CurrentModes[0].DispInfo.TargetId=PI5_RP1_DPI_TARGET;
++            m_CurrentModes[1].DispInfo.TargetId=0;
++            for(ULONG port=0;port<MAX_CHILDREN;++port)InterlockedExchange(&m_Connected[port],port==PI5_RP1_DPI_TARGET);
++            RecordStart(10,STATUS_SUCCESS,&panel.DispInfo);
++            m_Flags.DriverStarted = TRUE;
++            *pNumberOfViews = MAX_VIEWS;
++            *pNumberOfChildren = MAX_CHILDREN;
++            return STATUS_SUCCESS;
++        }
++        if(m_Rp1DpiConfig.Enabled)BddTrace(199,STATUS_NOT_FOUND,dpiScanout.LowPart,m_CurrentModes[0].DispInfo.PhysicAddress.LowPart);
++    }
+     Status=PI5_DISPLAY_HW::FindPostPort(&m_DeviceInfo,&m_CurrentModes[0].DispInfo,&m_PostTarget);
+     if(Status!=STATUS_SUCCESS || m_PostTarget>=MAX_CHILDREN){RecordStart(7,Status,&m_CurrentModes[0].DispInfo);return Status==STATUS_SUCCESS?STATUS_NOT_SUPPORTED:Status;}
+     auto& boot=m_CurrentModes[0];
+@@ -151,7 +178,8 @@ NTSTATUS BASIC_DISPLAY_DRIVER::StartDevice(_In_  DXGK_START_INFO*   pDxgkStartIn
+     RecordStart(5,STATUS_SUCCESS,&boot.DispInfo);
+     m_Flags.DriverStarted = TRUE;
+     *pNumberOfViews = MAX_VIEWS;
+-    *pNumberOfChildren = MAX_CHILDREN;
++    // HDMI-owned boots keep the upstream two-connector topology.
++    *pNumberOfChildren = PI5_RP1_DPI_TARGET;
+ 
+ 
+    return STATUS_SUCCESS;
+@@ -160,7 +188,7 @@ NTSTATUS BASIC_DISPLAY_DRIVER::StartDevice(_In_  DXGK_START_INFO*   pDxgkStartIn
+ NTSTATUS BASIC_DISPLAY_DRIVER::StartOutput(ULONG target)
+ {
+     PAGED_CODE();
+-    if(!m_SecondHeadEnabled||target>=MAX_CHILDREN||target==m_PostTarget)return STATUS_NOT_SUPPORTED;
++    if(!m_SecondHeadEnabled||target>=PI5_RP1_DPI_TARGET||DpiPost()||target==m_PostTarget)return STATUS_NOT_SUPPORTED;
+     if(Native(target).Active())return STATUS_SUCCESS;
+     auto& mode=m_CurrentModes[SourceForTarget(target)];
+     NTSTATUS status=PostNative().SecondaryMode(&mode.DispInfo);
+@@ -189,8 +217,11 @@ NTSTATUS BASIC_DISPLAY_DRIVER::CleanUp()
+ {
+     PAGED_CODE();
+ 
+-    NTSTATUS status=Native(1-m_PostTarget).Stop();
+-    if(status!=STATUS_SUCCESS)return status;
++    NTSTATUS status=STATUS_SUCCESS;
++    for(ULONG target=0;target<MAX_CHILDREN;++target)if(target!=m_PostTarget){
++        status=Native(target).Stop();
++        if(status!=STATUS_SUCCESS)return status;
++    }
+     status=PostNative().Stop();
+     if(status!=STATUS_SUCCESS)return status;
+ 
+@@ -279,6 +310,11 @@ NTSTATUS BASIC_DISPLAY_DRIVER::QueryChildRelations(_Out_writes_bytes_(ChildRelat
+         // TODO: Replace 0 with the actual ACPI ID of the child device, if available
+         pChildRelations[ChildIndex].AcpiUid = 0;
+         pChildRelations[ChildIndex].ChildUid = ChildIndex;
++        if(ChildIndex==PI5_RP1_DPI_TARGET){
++            // Built-in RP1 DPI panel: fixed, always present.
++            pChildRelations[ChildIndex].ChildCapabilities.HpdAwareness = HpdAwarenessAlwaysConnected;
++            pChildRelations[ChildIndex].ChildCapabilities.Type.VideoOutput.InterfaceTechnology = D3DKMDT_VOT_INTERNAL;
++        }
+     }
+ 
+     return STATUS_SUCCESS;
+@@ -764,7 +800,7 @@ BOOLEAN BASIC_DISPLAY_DRIVER::InterruptRoutine(_In_  ULONG MessageNumber)
+ {
+     UNREFERENCED_PARAMETER(MessageNumber);
+ 
+-    BOOLEAN first=m_Native.Interrupt(),second=m_Secondary.Interrupt();return first||second;
++    BOOLEAN first=m_Native.Interrupt(),second=m_Secondary.Interrupt(),third=m_Dpi.Interrupt();return first||second||third;
+ }
+ 
+ VOID BASIC_DISPLAY_DRIVER::ResetDevice(VOID)
+diff --git a/pi5-graphics/display/bdd.hxx b/pi5-graphics/display/bdd.hxx
+index c458119..75bf9b0 100644
+--- a/pi5-graphics/display/bdd.hxx
++++ b/pi5-graphics/display/bdd.hxx
+@@ -85,7 +85,8 @@ typedef struct _BLT_INFO
+     UINT Height; // For the unrotated image
+ } BLT_INFO;
+ 
+-#define MAX_CHILDREN                   2
++// Targets 0/1 = HDMI0/HDMI1, 2 = RP1 DPI panel (TypixDeck). Two sources.
++#define MAX_CHILDREN                   3
+ #define MAX_VIEWS                      2
+ 
+ typedef struct _BDD_FLAGS
+@@ -213,18 +214,22 @@ private:
+ public:
+     PI5_DISPLAY_HW m_Native;
+     PI5_DISPLAY_HW m_Secondary;
++    PI5_DISPLAY_HW m_Dpi;          // forwards to m_Rp1Dpi
++    PI5_RP1_DPI m_Rp1Dpi;
++    PI5_RP1_DPI_CONFIG m_Rp1DpiConfig={};
+     BOOLEAN m_SecondHeadEnabled=FALSE;
+     BOOLEAN m_AutoHotplug=FALSE,m_VsyncEnabled=FALSE;
+     volatile LONG m_Connected[MAX_CHILDREN]={};
+     ULONG m_PostTarget=0;
+     NTSTATUS StartOutput(ULONG target);
+-    PI5_DISPLAY_HW& Native(UINT target){return target?m_Secondary:m_Native;}
++    PI5_DISPLAY_HW& Native(UINT target){return target==PI5_RP1_DPI_TARGET?m_Dpi:target?m_Secondary:m_Native;}
++    bool DpiPost() const {return m_PostTarget==PI5_RP1_DPI_TARGET;}
+     PI5_DISPLAY_HW& SourceNative(UINT source){return Native(m_CurrentModes[source].DispInfo.TargetId);}
+     UINT SourceForTarget(UINT target) const {for(UINT i=0;i<MAX_VIEWS;++i)if(m_CurrentModes[i].DispInfo.TargetId==target)return i;return 0;}
+     UINT PostSource() const {return SourceForTarget(m_PostTarget);}
+     PI5_DISPLAY_HW& PostNative(){return Native(m_PostTarget);}
+-    NTSTATUS DrainFlips(){for(UINT i=0;i<MAX_VIEWS;++i){NTSTATUS s=Native(i).DrainFlips();if(s!=STATUS_SUCCESS)return s;}return STATUS_SUCCESS;}
+-    NTSTATUS ControlInterrupt(DXGK_INTERRUPT_TYPE type,BOOLEAN enable){for(UINT i=0;i<MAX_VIEWS;++i)if(Native(i).Active()){NTSTATUS s=Native(i).Control(type,enable);if(s!=STATUS_SUCCESS)return s;}m_VsyncEnabled=enable;return STATUS_SUCCESS;}
++    NTSTATUS DrainFlips(){for(UINT i=0;i<MAX_CHILDREN;++i){NTSTATUS s=Native(i).DrainFlips();if(s!=STATUS_SUCCESS)return s;}return STATUS_SUCCESS;}
++    NTSTATUS ControlInterrupt(DXGK_INTERRUPT_TYPE type,BOOLEAN enable){for(UINT i=0;i<MAX_CHILDREN;++i)if(Native(i).Active()){NTSTATUS s=Native(i).Control(type,enable);if(s!=STATUS_SUCCESS)return s;}m_VsyncEnabled=enable;return STATUS_SUCCESS;}
+     BASIC_DISPLAY_DRIVER(_In_ DEVICE_OBJECT* pPhysicalDeviceObject);
+     ~BASIC_DISPLAY_DRIVER();
+ 
+diff --git a/pi5-graphics/display/bdd_ddi.cxx b/pi5-graphics/display/bdd_ddi.cxx
+index c796342..df8905c 100644
+--- a/pi5-graphics/display/bdd_ddi.cxx
++++ b/pi5-graphics/display/bdd_ddi.cxx
+@@ -24,7 +24,7 @@ static NTSTATUS APIENTRY Pi5Escape(CONST HANDLE adapter,CONST DXGKARG_ESCAPE *es
+ }
+ static NTSTATUS APIENTRY Pi5GetScanline(CONST HANDLE adapter,DXGKARG_GETSCANLINE *scan)
+ {
+-    if(scan->VidPnTargetId>=MAX_VIEWS)return STATUS_INVALID_PARAMETER;
++    if(scan->VidPnTargetId>=MAX_CHILDREN)return STATUS_INVALID_PARAMETER;
+     auto driver=static_cast<BASIC_DISPLAY_DRIVER*>(adapter);
+     if(!driver->Native(scan->VidPnTargetId).Active())return STATUS_INVALID_PARAMETER;
+     ULONG line=driver->Native(scan->VidPnTargetId).Scanline();
+diff --git a/pi5-graphics/display/bdd_dmm.cxx b/pi5-graphics/display/bdd_dmm.cxx
+index b911b4f..dd2d85b 100644
+--- a/pi5-graphics/display/bdd_dmm.cxx
++++ b/pi5-graphics/display/bdd_dmm.cxx
+@@ -884,7 +884,7 @@ NTSTATUS BASIC_DISPLAY_DRIVER::IsVidPnSourceModeFieldsValid(CONST D3DKMDT_VIDPN_
+ NTSTATUS BASIC_DISPLAY_DRIVER::AddSourceModes(const DXGK_VIDPNSOURCEMODESET_INTERFACE *api,
+     D3DKMDT_HVIDPNSOURCEMODESET set,D3DDDI_VIDEO_PRESENT_SOURCE_ID source,const D3DKMDT_VIDEO_SIGNAL_INFO *target)
+ {
+-    PAGED_CODE();if(source>=MAX_VIEWS)return STATUS_INVALID_PARAMETER;
++    PAGED_CODE();if(source>=MAX_CHILDREN)return STATUS_INVALID_PARAMETER; // a target id
+     const auto&monitor=Native(source).MonitorInfo();
+     for(ULONG i=0;i<monitor.Count;++i){const auto&t=monitor.Modes[i];
+         if(target&&(target->ActiveSize.cx!=t.HDisplay||target->ActiveSize.cy!=t.VDisplay))continue;
+@@ -901,7 +901,7 @@ NTSTATUS BASIC_DISPLAY_DRIVER::AddSourceModes(const DXGK_VIDPNSOURCEMODESET_INTE
+ NTSTATUS BASIC_DISPLAY_DRIVER::AddTargetModes(const DXGK_VIDPNTARGETMODESET_INTERFACE *api,
+     D3DKMDT_HVIDPNTARGETMODESET set,const D3DKMDT_VIDPN_SOURCE_MODE *sourceMode,D3DDDI_VIDEO_PRESENT_SOURCE_ID source)
+ {
+-    PAGED_CODE();if(source>=MAX_VIEWS)return STATUS_INVALID_PARAMETER;
++    PAGED_CODE();if(source>=MAX_CHILDREN)return STATUS_INVALID_PARAMETER; // a target id
+     const auto&monitor=Native(source).MonitorInfo();
+     for(ULONG i=0;i<monitor.Count;++i){const auto&t=monitor.Modes[i];
+         if(sourceMode&&(sourceMode->Format.Graphics.PrimSurfSize.cx!=t.HDisplay||sourceMode->Format.Graphics.PrimSurfSize.cy!=t.VDisplay))continue;
+@@ -913,7 +913,7 @@ NTSTATUS BASIC_DISPLAY_DRIVER::AddTargetModes(const DXGK_VIDPNTARGETMODESET_INTE
+ }
+ NTSTATUS BASIC_DISPLAY_DRIVER::AddMonitorModes(const DXGKARG_RECOMMENDMONITORMODES *request)
+ {
+-    PAGED_CODE();ULONG source=request->VideoPresentTargetId;if(source>=MAX_VIEWS)return STATUS_INVALID_PARAMETER;
++    PAGED_CODE();ULONG source=request->VideoPresentTargetId;if(source>=MAX_CHILDREN)return STATUS_INVALID_PARAMETER;
+     const auto&monitor=Native(source).MonitorInfo();auto api=request->pMonitorSourceModeSetInterface;auto set=request->hMonitorSourceModeSet;
+     for(ULONG i=0;i<monitor.Count;++i){
+         D3DKMDT_MONITOR_SOURCE_MODE *mode=nullptr;NTSTATUS s=api->pfnCreateNewModeInfo(set,&mode);if(!NT_SUCCESS(s))return s;
+diff --git a/pi5-graphics/display/pi5-display-hw.cxx b/pi5-graphics/display/pi5-display-hw.cxx
+index bdbab81..a545fce 100644
+--- a/pi5-graphics/display/pi5-display-hw.cxx
++++ b/pi5-graphics/display/pi5-display-hw.cxx
+@@ -51,6 +51,7 @@ VOID PI5_DISPLAY_HW::Write(ULONG unit,ULONG offset,ULONG value) {
+     WRITE_REGISTER_ULONG(reinterpret_cast<PULONG>(Reg[unit]+offset),value);
+ }
+ NTSTATUS PI5_DISPLAY_HW::SecondaryMode(DXGK_DISPLAY_INFORMATION *display) const {
++    if(Rp1)return STATUS_NOT_SUPPORTED;
+     if(!display||!Reg[2]||!Connected(1-Port))return STATUS_DEVICE_NOT_CONNECTED;
+     ULONG width=(Read(2,0x10)&65535)*2,height=Read(2,0x18)&65535;
+     if(!(Read(2,0)&1)||Read(2,4)!=3||width<640||width>4096||height<480||height>2160||(width&15))return STATUS_NOT_SUPPORTED;
+@@ -88,6 +89,7 @@ BOOLEAN PI5_DISPLAY_HW::WaitHead(ULONG head) {
+ }
+ NTSTATUS PI5_DISPLAY_HW::Start(const DXGK_DEVICE_INFO *device,const DXGKRNL_INTERFACE *dxgk,
+                               const DXGK_DISPLAY_INFORMATION *display,ULONG port,BOOLEAN ownsPost) {
++    if(Rp1)return STATUS_INVALID_DEVICE_REQUEST;
+     PAGED_CODE();
+     if(port>1||(!FullDisplay&&port))return STATUS_INVALID_PARAMETER;
+     Port=port;PostOwner=ownsPost;Dxgk=dxgk;Width=display->Width;Height=display->Height;Pitch=display->Pitch;OwnHead=0xf80+Port*0x20;
+@@ -273,9 +275,11 @@ static void TimingSignal(const pi5display::Timing &t,D3DKMDT_VIDEO_SIGNAL_INFO *
+     signal->ScanLineOrdering=D3DDDI_VSSLO_PROGRESSIVE;
+ }
+ VOID PI5_DISPLAY_HW::ModeSignal(ULONG index,D3DKMDT_VIDEO_SIGNAL_INFO *signal) const {
++    if(Rp1){Rp1->ModeSignal(index,signal);return;}
+     TimingSignal(Monitor.Modes[index],signal);
+ }
+ LONG PI5_DISPLAY_HW::FindMode(const D3DKMDT_VIDEO_SIGNAL_INFO &signal) const {
++    if(Rp1)return Rp1->FindMode(signal);
+     for(ULONG i=0;i<Monitor.Count;++i){const auto&t=Monitor.Modes[i];
+         if(signal.ActiveSize.cx==t.HDisplay&&signal.ActiveSize.cy==t.VDisplay&&
+            signal.TotalSize.cx==t.HTotal&&signal.TotalSize.cy==t.VTotal&&
+@@ -284,6 +288,7 @@ LONG PI5_DISPLAY_HW::FindMode(const D3DKMDT_VIDEO_SIGNAL_INFO &signal) const {
+     return -1;
+ }
+ NTSTATUS PI5_DISPLAY_HW::Descriptor(ULONG offset,ULONG bytes,PVOID buffer) const {
++    if(Rp1)return Rp1->Descriptor(offset,bytes,buffer);
+     if(!Monitor.Bytes)return STATUS_GRAPHICS_CHILD_DESCRIPTOR_NOT_SUPPORTED;
+     if(offset>=Monitor.Bytes)return STATUS_MONITOR_NO_MORE_DESCRIPTOR_DATA;
+     if(!buffer||!bytes)return STATUS_INVALID_PARAMETER;
+@@ -316,6 +321,7 @@ NTSTATUS PI5_DISPLAY_HW::OpenMonitor(){
+     return RefreshMonitor(FALSE);
+ }
+ NTSTATUS PI5_DISPLAY_HW::RefreshMonitor(BOOLEAN requireEdid){
++    if(Rp1)return STATUS_SUCCESS;
+     PAGED_CODE();
+     if(!MailboxHandle)return STATUS_INVALID_DEVICE_STATE;
+     RtlZeroMemory(&Monitor,sizeof(Monitor));
+@@ -521,6 +527,7 @@ NTSTATUS PI5_DISPLAY_HW::ProgramMode(const pi5display::Timing &timing){
+     BddTrace(93,s,Port,(Width<<16)|Height);return s==STATUS_SUCCESS?mask:s;
+ }
+ NTSTATUS PI5_DISPLAY_HW::SetMode(ULONG index,DXGK_DISPLAY_INFORMATION *display){
++    if(Rp1)return Rp1->SetMode(index,display);
+     PAGED_CODE();if(index>=Monitor.Count||!display)return STATUS_INVALID_PARAMETER;
+     NTSTATUS s=ProgramMode(Monitor.Modes[index]);if(s!=STATUS_SUCCESS)return s;
+     TimingChanged=!pi5display::Same(CurrentTiming,OriginalTiming)||CurrentTiming.Flags!=OriginalTiming.Flags;
+@@ -533,6 +540,7 @@ BOOLEAN PI5_DISPLAY_HW::SynchronizeMask(PVOID context) {
+     return TRUE;
+ }
+ NTSTATUS PI5_DISPLAY_HW::Control(DXGK_INTERRUPT_TYPE type,BOOLEAN enable) {
++    if(Rp1)return Rp1->Control(type,enable);
+     PAGED_CODE();
+     if(type!=(FullDisplay?DXGK_INTERRUPT_CRTC_VSYNC:DXGK_INTERRUPT_DISPLAYONLY_VSYNC))return STATUS_NOT_SUPPORTED;
+     if(!Owned)return STATUS_DEVICE_NOT_READY;
+@@ -541,6 +549,7 @@ NTSTATUS PI5_DISPLAY_HW::Control(DXGK_INTERRUPT_TYPE type,BOOLEAN enable) {
+     return Dxgk->DxgkCbSynchronizeExecution(Dxgk->DeviceHandle,SynchronizeMask,this,0,&result);
+ }
+ BOOLEAN PI5_DISPLAY_HW::Interrupt() {
++    if(Rp1)return Rp1->Interrupt();
+     InterlockedIncrement(&IsrCalls);
+     if(!Reg[1] || !Owned || !(Read(1,0x28)&0x80))return FALSE;
+     Write(1,0x28,0x80);if(ModeChanging)return TRUE;InterlockedIncrement(&Irqs);
+@@ -569,12 +578,14 @@ BOOLEAN PI5_DISPLAY_HW::Interrupt() {
+     return TRUE;
+ }
+ VOID PI5_DISPLAY_HW::RefreshDpc() {
++    if(Rp1){Rp1->RefreshDpc();return;}
+     // KeSetEvent cannot run at the display interrupt's DIRQL.
+     if(RefreshWaiters)KeSetEvent(&RefreshWake,IO_NO_INCREMENT,FALSE);
+ }
+ struct PI5_FLIP_REQUEST {PI5_DISPLAY_HW *Self;ULONG Offset;LONGLONG Address;BOOLEAN Flip,NoWait;NTSTATUS Status;
+     PI5_DISPLAY_HW::FLIP_COMPLETION Completion;PVOID Context;ULONG Fence;};
+ VOID PI5_DISPLAY_HW::PublishPendingFlip() {
++    if(Rp1){Rp1->PublishPendingFlip();return;}
+     if(!Owned||Pending<0||PendingArmed)return;
+     PendingArmed=1;KeMemoryBarrier();Write(0,0x110,OwnHead+static_cast<ULONG>(Pending)*10);
+     Write(1,0x24,0x80);
+@@ -583,6 +594,7 @@ BOOLEAN PI5_DISPLAY_HW::SynchronizePublish(PVOID context) {
+     static_cast<PI5_DISPLAY_HW*>(context)->PublishPendingFlip();return TRUE;
+ }
+ NTSTATUS PI5_DISPLAY_HW::AttachDirectSegment(PVOID memory,PHYSICAL_ADDRESS physical,ULONG bytes) {
++    if(Rp1)return Rp1->AttachDirectSegment(memory,physical,bytes);
+     PAGED_CODE();
+     // The platform has no HVS IOMMU. Confirm that the HAL common-buffer DMA
+     // address is its CPU physical address before applying that same mapping
+@@ -595,6 +607,7 @@ NTSTATUS PI5_DISPLAY_HW::AttachDirectSegment(PVOID memory,PHYSICAL_ADDRESS physi
+     return STATUS_SUCCESS;
+ }
+ NTSTATUS PI5_DISPLAY_HW::QueueDirectScanout(ULONGLONG offset) {
++    if(Rp1)return Rp1->QueueDirectScanout(offset);
+     if(!Owned||!FullDisplay||!DirectSegment||Pending>=0||ModeChanging)return STATUS_INVALID_DEVICE_STATE;
+     if((offset&4095)||offset>DirectBytes||((Pitch*Height+4095)&~4095u)>DirectBytes-offset)return STATUS_INVALID_PARAMETER;
+     ULONG index=1u-static_cast<ULONG>(Front);ULONGLONG address=DirectBase+offset;
+@@ -647,6 +660,7 @@ NTSTATUS PI5_DISPLAY_HW::WaitForFlip() {
+     return status==STATUS_SUCCESS?restored:status;
+ }
+ NTSTATUS PI5_DISPLAY_HW::PrepareScanout(BOOLEAN flip,ULONG *offset) {
++    if(Rp1)return Rp1->PrepareScanout(flip,offset);
+     PAGED_CODE();
+     if(!offset||!FrameBytes)return STATUS_INVALID_PARAMETER;
+     NTSTATUS status=WaitForFlip();if(status!=STATUS_SUCCESS)return status;
+@@ -657,6 +671,7 @@ BOOLEAN PI5_DISPLAY_HW::SynchronizeCancelCompletion(PVOID context) {
+ }
+ NTSTATUS PI5_DISPLAY_HW::CommitScanout(ULONG offset,LONGLONG address,BOOLEAN flip,BOOLEAN noWait,ULONG interval,
+                                      FLIP_COMPLETION completion,PVOID context,ULONG fence) {
++    if(Rp1)return Rp1->CommitScanout(offset,address,flip,noWait,interval,completion,context,fence);
+     PAGED_CODE();
+     if(!FrameBytes||interval>4||(noWait&&interval>1)||(completion&&(!flip||noWait||interval!=1)))return STATUS_INVALID_PARAMETER;
+     PI5_FLIP_REQUEST request={this,offset,address,flip,noWait,STATUS_UNSUCCESSFUL,completion,context,fence};BOOLEAN called=FALSE;
+@@ -670,12 +685,14 @@ NTSTATUS PI5_DISPLAY_HW::CommitScanout(ULONG offset,LONGLONG address,BOOLEAN fli
+     return STATUS_SUCCESS;
+ }
+ VOID PI5_DISPLAY_HW::ClearFramebuffers() {
++    if(Rp1){Rp1->ClearFramebuffers();return;}
+     if(!Buffer)return;
+     for(ULONG frame=0;frame<FramebufferCount();++frame){auto pixels=static_cast<volatile ULONG*>(FramebufferAt(frame));
+         for(ULONG i=0;i<Pitch*Height/4;++i)pixels[i]=0;
+     }KeMemoryBarrier();
+ }
+ VOID PI5_DISPLAY_HW::Visibility(BOOLEAN visible) {
++    if(Rp1){Rp1->Visibility(visible);return;}
+     Visible=visible;
+     if(Owned&&Reg[8]){
+         // Keep sync and scanout running while hiding pixels. A primary belongs
+@@ -695,6 +712,7 @@ VOID PI5_DISPLAY_HW::RecordFrame() {
+ }
+ #if DBG
+ VOID PI5_DISPLAY_HW::SnapshotFrames(PI5_FRAME_STATUS *out) {
++    if(Rp1){RtlZeroMemory(out,sizeof(*out));out->Blackouts=BlackoutCount();return;}
+     LARGE_INTEGER frequency;KeQueryPerformanceCounter(&frequency);out->Frequency=frequency.QuadPart;out->Blackouts=BlackoutCount();out->Reserved=0;
+     for(unsigned attempt=0;attempt<16;++attempt){LONG generation=InterlockedCompareExchange(&FrameGeneration,0,0);if(generation&1){KeStallExecutionProcessor(1);continue;}
+         out->Sequence=static_cast<uint64_t>(InterlockedCompareExchange64(&FrameSequence,0,0));RtlCopyMemory(out->Samples,FrameSamples,sizeof(FrameSamples));KeMemoryBarrier();
+@@ -703,6 +721,7 @@ VOID PI5_DISPLAY_HW::SnapshotFrames(PI5_FRAME_STATUS *out) {
+     out->Sequence=0;
+ }
+ NTSTATUS PI5_DISPLAY_HW::CheckFlips() {
++    if(Rp1)return Rp1->CheckFlips();
+     if(!FullDisplay)return STATUS_INVALID_DEVICE_STATE;
+     for(ULONG i=0;i<6;++i){ULONG offset=0;NTSTATUS status=PrepareScanout(TRUE,&offset);if(status!=STATUS_SUCCESS)return status;
+         status=CommitScanout(offset,0,TRUE,(i&1)!=0,1);if(status!=STATUS_SUCCESS)return status;
+@@ -718,6 +737,7 @@ BOOLEAN PI5_DISPLAY_HW::SynchronizeStop(PVOID context) {
+     return SynchronizeMask(self);
+ }
+ NTSTATUS PI5_DISPLAY_HW::Stop() {
++    if(Rp1)return Rp1->Stop();
+     PAGED_CODE();
+     if(Owned){
+         if(TimingChanged){NTSTATUS restored=ProgramMode(OriginalTiming);if(restored!=STATUS_SUCCESS)return restored;TimingChanged=FALSE;}
+@@ -764,6 +784,7 @@ NTSTATUS PI5_DISPLAY_HW::Stop() {
+     return STATUS_SUCCESS;
+ }
+ NTSTATUS PI5_DISPLAY_HW::WaitForRefresh(ULONG count) {
++    if(Rp1)return Rp1->WaitForRefresh(count);
+     PAGED_CODE();
+     if(count>4||!Reg[0]||!Owned)return STATUS_INVALID_PARAMETER;
+     if(!count)return STATUS_SUCCESS;
+@@ -788,6 +809,7 @@ NTSTATUS PI5_DISPLAY_HW::WaitForRefresh(ULONG count) {
+     return status==STATUS_SUCCESS?restored:status;
+ }
+ ULONG PI5_DISPLAY_HW::Scanline() const {
++    if(Rp1)return Rp1->Scanline();
+     if(!Reg[0] || !Width)return Height;
+     ULONG state=Read(0,0x118);
+     if(((state>>13)&3)!=2)return Height;
+@@ -799,6 +821,7 @@ ULONG PI5_DISPLAY_HW::Scanline() const {
+     return line-fifo-1;
+ }
+ VOID PI5_DISPLAY_HW::Signal(D3DKMDT_VIDEO_SIGNAL_INFO *signal) const {
++    if(Rp1){Rp1->Signal(signal);return;}
+     RtlZeroMemory(signal,sizeof(*signal));
+     signal->VideoStandard=D3DKMDT_VSS_OTHER;
+     signal->ActiveSize.cx=Width;signal->ActiveSize.cy=Height;
+@@ -809,6 +832,7 @@ VOID PI5_DISPLAY_HW::Signal(D3DKMDT_VIDEO_SIGNAL_INFO *signal) const {
+     signal->ScanLineOrdering=D3DDDI_VSSLO_PROGRESSIVE;
+ }
+ VOID PI5_DISPLAY_HW::Snapshot(PI5_DISPLAY_STATUS *out) {
++    if(Rp1){Rp1->Snapshot(out);return;}
+     RtlZeroMemory(out,sizeof(*out));out->Magic=PI5_DISPLAY_QUERY_MAGIC;out->Version=PI5_DISPLAY_QUERY_VERSION;out->Debug=DBG;
+     out->Owned=Owned;out->Fault=Fault;out->ClockMask=ClockMask;out->Irqs=Irqs;out->Notified=Notified;
+     out->Width=Width;out->Height=Height;out->Pitch=Pitch;out->OldHead=OldHead;out->OwnHead=OwnHead;
+@@ -827,6 +851,7 @@ VOID PI5_DISPLAY_HW::Snapshot(PI5_DISPLAY_STATUS *out) {
+         out->PvIntEnable=Read(1,0x24);out->PvIntStatus=Read(1,0x28);}
+ }
+ NTSTATUS PI5_DISPLAY_HW::Presented(ULONG width,ULONG height) {
++    if(Rp1)return Rp1->Presented(width,height);
+     if(Fault || !Owned || !Buffer)return STATUS_DEVICE_HARDWARE_ERROR;
+     KeMemoryBarrier();++Presents;SourceWidth=width;SourceHeight=height;
+     if(Presents==1 || !(Presents&63)){
+@@ -838,6 +863,7 @@ NTSTATUS PI5_DISPLAY_HW::Presented(ULONG width,ULONG height) {
+ 
+ #if DBG
+ VOID PI5_DISPLAY_HW::SnapshotNative(PI5_NATIVE_STATUS *out) {
++    if(Rp1){RtlZeroMemory(out,sizeof(*out));out->Magic=PI5_NATIVE_QUERY_MAGIC;out->Version=1;return;}
+     RtlZeroMemory(out,sizeof(*out));out->Magic=PI5_NATIVE_QUERY_MAGIC;out->Version=1;
+     out->Count=pi5display::NativeFieldCount;
+     static_assert(pi5display::NativeFieldCount<=96,"diagnostic snapshot capacity");
+@@ -871,6 +897,7 @@ VOID PI5_DISPLAY_HW::SnapshotNative(PI5_NATIVE_STATUS *out) {
+     if(Reg[0])for(ULONG i=0;i<8;++i)out->HvsGlobal[i]=Read(0,0x20+i*4);
+ }
+ VOID PI5_DISPLAY_HW::SnapshotHdmi(PI5_HDMI_STATUS *out) {
++    if(Rp1){RtlZeroMemory(out,sizeof(*out));out->Magic=PI5_HDMI_QUERY_MAGIC;out->Version=1;out->Debug=DBG;return;}
+     RtlZeroMemory(out,sizeof(*out));out->Magic=PI5_HDMI_QUERY_MAGIC;out->Version=1;out->Debug=DBG;
+     static const ULONG hdmiOffsets[]={0,4,8,12,0xec,0xf0,0xf4,0xf8,0x1c8,0x1e4};
+     for(ULONG port=0;port<2;++port){
+diff --git a/pi5-graphics/display/pi5-display-hw.hxx b/pi5-graphics/display/pi5-display-hw.hxx
+index dcd2886..fe61f0f 100644
+--- a/pi5-graphics/display/pi5-display-hw.hxx
++++ b/pi5-graphics/display/pi5-display-hw.hxx
+@@ -3,6 +3,7 @@
+ #include "pi5-display-abi.h"
+ #include "pi5-display-modes.h"
+ #include "pi5-native-mode.h"
++#include "pi5-rp1-dpi.hxx"
+ 
+ class PI5_DISPLAY_HW {
+ public:
+@@ -10,8 +11,13 @@ public:
+     static NTSTATUS FindPostPort(const DXGK_DEVICE_INFO *device,const DXGK_DISPLAY_INFORMATION *display,ULONG *port);
+     NTSTATUS Start(const DXGK_DEVICE_INFO *device,const DXGKRNL_INTERFACE *dxgk,
+                    const DXGK_DISPLAY_INFORMATION *display,ULONG port=0,BOOLEAN ownsPost=TRUE);
+-    bool Active() const {return Owned!=0;}
+-    bool Connected(ULONG port) const {return port<2&&Reg[6+port]&&(Read(6+port,0x1c8)&1)!=0;}
++    // TypixDeck: a PI5_DISPLAY_HW bound to an RP1 DPI output forwards every
++    // public operation to it; its own HVS state then stays unused.
++    void UseRp1(PI5_RP1_DPI *rp1){Rp1=rp1;}
++    bool IsRp1() const {return Rp1!=nullptr;}
++    PI5_RP1_DPI *Rp1Output() const {return Rp1;}
++    bool Active() const {return Rp1?Rp1->Active():Owned!=0;}
++    bool Connected(ULONG port) const {if(Rp1)return port==PI5_RP1_DPI_TARGET&&Rp1->Active();return port<2&&Reg[6+port]&&(Read(6+port,0x1c8)&1)!=0;}
+     NTSTATUS SecondaryMode(DXGK_DISPLAY_INFORMATION *display) const;
+     NTSTATUS RefreshMonitor(BOOLEAN requireEdid=TRUE);
+     void Pair(PI5_DISPLAY_HW *peer){Peer=peer;}
+@@ -23,19 +29,19 @@ public:
+     ULONG Scanline() const;
+     NTSTATUS WaitForRefresh(ULONG count);
+     VOID Signal(D3DKMDT_VIDEO_SIGNAL_INFO *signal) const;
+-    const pi5display::Monitor &MonitorInfo() const {return Monitor;}
++    const pi5display::Monitor &MonitorInfo() const {return Rp1?Rp1->MonitorInfo():Monitor;}
+     VOID ModeSignal(ULONG index,D3DKMDT_VIDEO_SIGNAL_INFO *signal) const;
+     LONG FindMode(const D3DKMDT_VIDEO_SIGNAL_INFO &signal) const;
+     NTSTATUS SetMode(ULONG index,DXGK_DISPLAY_INFORMATION *display);
+     NTSTATUS Descriptor(ULONG offset,ULONG bytes,PVOID buffer) const;
+-    PVOID Framebuffer() const {return FramebufferAt(static_cast<ULONG>(Front));}
+-    PVOID FramebufferAt(ULONG index) const {return index<2&&DirectPixels[index]?DirectPixels[index]:Buffer?const_cast<ULONG*>(Buffer+1024+SIZE_T(index)*FrameBytes/4):nullptr;}
+-    ULONG Stride() const {return Pitch;}
+-    ULONG HeightPixels() const {return Height;}
+-    ULONG FramebufferCount() const {return FullDisplay?2u:1u;}
+-    PVOID ScanoutMemory() const {return Buffer?const_cast<ULONG*>(Buffer+1024):nullptr;}
+-    ULONG ScanoutBytes() const {return FrameBytes*FramebufferCount();}
+-    PHYSICAL_ADDRESS Address() const {PHYSICAL_ADDRESS a=Dma;if(DirectPixels[Front])a.QuadPart=DirectAddresses[Front];else a.QuadPart+=4096+SIZE_T(Front)*FrameBytes;return a;}
++    PVOID Framebuffer() const {return Rp1?Rp1->Framebuffer():FramebufferAt(static_cast<ULONG>(Front));}
++    PVOID FramebufferAt(ULONG index) const {return Rp1?Rp1->FramebufferAt(index):index<2&&DirectPixels[index]?DirectPixels[index]:Buffer?const_cast<ULONG*>(Buffer+1024+SIZE_T(index)*FrameBytes/4):nullptr;}
++    ULONG Stride() const {return Rp1?Rp1->Stride():Pitch;}
++    ULONG HeightPixels() const {return Rp1?Rp1->HeightPixels():Height;}
++    ULONG FramebufferCount() const {return Rp1?Rp1->FramebufferCount():FullDisplay?2u:1u;}
++    PVOID ScanoutMemory() const {return Rp1?Rp1->ScanoutMemory():Buffer?const_cast<ULONG*>(Buffer+1024):nullptr;}
++    ULONG ScanoutBytes() const {return Rp1?Rp1->ScanoutBytes():FrameBytes*FramebufferCount();}
++    PHYSICAL_ADDRESS Address() const {if(Rp1)return Rp1->Address();PHYSICAL_ADDRESS a=Dma;if(DirectPixels[Front])a.QuadPart=DirectAddresses[Front];else a.QuadPart+=4096+SIZE_T(Front)*FrameBytes;return a;}
+     NTSTATUS AttachDirectSegment(PVOID memory,PHYSICAL_ADDRESS physical,ULONG bytes);
+     // Called with the display interrupt synchronized. Only register writes;
+     // all rendering to this linear allocation has already completed.
+@@ -44,7 +50,7 @@ public:
+     using FLIP_COMPLETION=VOID(*)(PVOID,ULONG);
+     NTSTATUS CommitScanout(ULONG offset,LONGLONG address,BOOLEAN flip,BOOLEAN noWait,ULONG interval,
+                           FLIP_COMPLETION completion=nullptr,PVOID context=nullptr,ULONG fence=0);
+-    NTSTATUS DrainFlips() {return Owned&&FullDisplay?WaitForFlip():STATUS_SUCCESS;}
++    NTSTATUS DrainFlips() {if(Rp1)return Rp1->DrainFlips();return Owned&&FullDisplay?WaitForFlip():STATUS_SUCCESS;}
+     // Caller holds the display interrupt synchronization lock.
+     VOID PublishPendingFlip();
+     VOID ClearFramebuffers();
+@@ -55,7 +61,7 @@ public:
+     VOID SnapshotFrames(PI5_FRAME_STATUS *out);
+     NTSTATUS CheckFlips();
+ #endif
+-    const DXGK_DISPLAY_INFORMATION &PostDisplay() const {return OriginalDisplay;}
++    const DXGK_DISPLAY_INFORMATION &PostDisplay() const {return Rp1?Rp1->PostDisplay():OriginalDisplay;}
+     NTSTATUS Presented(ULONG width,ULONG height);
+     void FullWddm() {FullDisplay=TRUE;}
+     void BlackedOut(ULONG reason) {BlackoutReason=reason;InterlockedIncrement(&Blackouts);}
+@@ -80,6 +86,7 @@ private:
+     VOID WriteCurrentLists();
+     NTSTATUS WaitTiming(const pi5display::Timing &timing);
+     PI5_DISPLAY_HW *Peer;
++    PI5_RP1_DPI *Rp1;
+     pi5display::Monitor Monitor;
+     pi5display::Timing OriginalTiming,CurrentTiming;
+     HANDLE MailboxHandle;
+diff --git a/pi5-graphics/display/pi5-rp1-dpi.cxx b/pi5-graphics/display/pi5-rp1-dpi.cxx
+new file mode 100644
+index 0000000..cfe367f
+--- /dev/null
++++ b/pi5-graphics/display/pi5-rp1-dpi.cxx
+@@ -0,0 +1,532 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent */
++// RP1 DPI display target for Pi5Graphics (TypixDeck). See pi5-rp1-dpi.hxx.
++// Everything here is untested on hardware.
++#include "bdd.hxx"
++
++namespace {
++// RP1 BAR1-relative blocks (4 KiB each).
++const ULONG Rp1Sysinfo=0x0,Rp1ClocksVideo=0x1c000,Rp1PllVideo=0x28000,Rp1VideoOutCfg=0x140000,Rp1DpiDma=0x148000;
++// DPI DMA registers.
++const ULONG DpiControl=0x00,DpiIrqEnable=0x04,DpiIrqFlags=0x08,DpiQos=0x0c,DpiAddressLow=0x10,DpiStride=0x14,
++    DpiVisible=0x18,DpiSyncWidth=0x1c,DpiBackPorch=0x20,DpiFrontPorch=0x24,DpiOmask=0x30,DpiRgbSize=0x34,
++    DpiPanics=0x38,DpiStatus=0x3c,DpiAddressHigh=0x40;
++const ULONG DpiArm=1u<<0,DpiAutoRepeat=1u<<1,DpiHsyncLow=1u<<13,DpiVsyncLow=1u<<14,DpiTimingEnables=0x3fu<<17;
++const ULONG DpiDmaReady=1u<<0,DpiUnderflow=1u<<1,DpiFrameStart=1u<<2,DpiAfifoEmpty=1u<<3;
++const ULONG VideoOutBlockId=0x24,VideoOutBlockValue=0x564f4346; // "VOCF"
++// Display-engine interrupt sources we silence in DPI mode (DISP _CRS).
++const ULONGLONG HvsL2Address=0x107c502000ull,HvsPvAddress[2]={0x107c410000ull,0x107c411000ull};
++const ULONG HvsL2Bytes=0x30,HvsPvBytes=0x100;
++
++PUCHAR MapRp1(ULONGLONG bar1,ULONG offset,BOOLEAN writable){
++    PHYSICAL_ADDRESS a;a.QuadPart=static_cast<LONGLONG>(bar1+offset);
++    return static_cast<PUCHAR>(MmMapIoSpaceEx(a,PAGE_SIZE,(writable?PAGE_READWRITE:PAGE_READONLY)|PAGE_NOCACHE));
++}
++ULONG Rd(PUCHAR base,ULONG offset){return READ_REGISTER_ULONG(reinterpret_cast<volatile ULONG*>(base+offset));}
++VOID Wr(PUCHAR base,ULONG offset,ULONG value){WRITE_REGISTER_ULONG(reinterpret_cast<volatile ULONG*>(base+offset),value);}
++VOID Delay(ULONG milliseconds){LARGE_INTEGER t;t.QuadPart=-LONGLONG(milliseconds)*10000;KeDelayExecutionThread(KernelMode,FALSE,&t);}
++// Field "rows minus one" in bits 0-11, "columns minus one" in bits 16-27.
++ULONG Rows(ULONG v){return (v&0xfff)+1;}
++ULONG Cols(ULONG v){return ((v>>16)&0xfff)+1;}
++VOID TimingSignal(const pi5display::Timing &t,D3DKMDT_VIDEO_SIGNAL_INFO *signal){
++    RtlZeroMemory(signal,sizeof(*signal));signal->VideoStandard=D3DKMDT_VSS_OTHER;
++    signal->ActiveSize.cx=t.HDisplay;signal->ActiveSize.cy=t.VDisplay;
++    signal->TotalSize.cx=t.HTotal;signal->TotalSize.cy=t.VTotal;signal->PixelRate=ULONGLONG(t.Clock)*1000;
++    signal->HSyncFreq.Numerator=t.Clock*1000;signal->HSyncFreq.Denominator=t.HTotal;
++    signal->VSyncFreq.Numerator=t.Clock*1000;signal->VSyncFreq.Denominator=ULONG(t.HTotal)*t.VTotal;
++    signal->ScanLineOrdering=D3DDDI_VSSLO_PROGRESSIVE;
++}
++struct FlipRequest {PI5_RP1_DPI *Self;ULONG Offset;LONGLONG Address;BOOLEAN Flip,NoWait;NTSTATUS Status;
++    PI5_RP1_DPI::FLIP_COMPLETION Completion;PVOID Context;ULONG Fence;};
++}
++
++BOOLEAN PI5_RP1_DPI::Probe(const PI5_RP1_DPI_CONFIG &config,PHYSICAL_ADDRESS *scanout){
++    PAGED_CODE();
++    if(!config.Enabled||!config.Bar1)return FALSE;
++    BOOLEAN running=FALSE;
++    PUCHAR sys=MapRp1(config.Bar1,Rp1Sysinfo,FALSE),cfg=nullptr,dpi=nullptr;
++    if(sys&&(Rd(sys,0)&0x0fffffffu)==0x1927u){
++        cfg=MapRp1(config.Bar1,Rp1VideoOutCfg,FALSE);dpi=MapRp1(config.Bar1,Rp1DpiDma,FALSE);
++        if(cfg&&dpi&&Rd(cfg,VideoOutBlockId)==VideoOutBlockValue&&(Rd(dpi,DpiControl)&(DpiArm|DpiAutoRepeat))==(DpiArm|DpiAutoRepeat)){
++            running=TRUE;
++            if(scanout)scanout->QuadPart=static_cast<LONGLONG>((ULONGLONG(Rd(dpi,DpiAddressHigh))<<32)|Rd(dpi,DpiAddressLow));
++        }
++    }
++    if(dpi)MmUnmapIoSpace(dpi,PAGE_SIZE);
++    if(cfg)MmUnmapIoSpace(cfg,PAGE_SIZE);
++    if(sys)MmUnmapIoSpace(sys,PAGE_SIZE);
++    return running;
++}
++
++NTSTATUS PI5_RP1_DPI::Map(const PI5_RP1_DPI_CONFIG &config){
++    Sysinfo=MapRp1(config.Bar1,Rp1Sysinfo,FALSE);Cfg=MapRp1(config.Bar1,Rp1VideoOutCfg,FALSE);
++    Dpi=MapRp1(config.Bar1,Rp1DpiDma,TRUE);Pll=MapRp1(config.Bar1,Rp1PllVideo,FALSE);Clocks=MapRp1(config.Bar1,Rp1ClocksVideo,FALSE);
++    return Sysinfo&&Cfg&&Dpi&&Pll&&Clocks?STATUS_SUCCESS:STATUS_INSUFFICIENT_RESOURCES;
++}
++VOID PI5_RP1_DPI::Unmap(){
++    PUCHAR *maps[]={&Sysinfo,&Cfg,&Dpi,&Pll,&Clocks};
++    for(auto m:maps)if(*m){MmUnmapIoSpace(*m,PAGE_SIZE);*m=nullptr;}
++}
++
++ULONG PI5_RP1_DPI::ReadClockKhz(){
++    // VCO = 50 MHz XOSC * (FBDIV_INT + FBDIV_FRAC/2^24) / REFDIV; the primary
++    // output divides by DIV1*DIV2, CLK_DPI by its integer divider. Only the
++    // configuration the TypixDeck firmware selects (aux source 2 = pll_video)
++    // is decoded; anything else falls back to the configured clock.
++    ULONG cs=Rd(Pll,0),fbInt=Rd(Pll,8)&0xfff,fbFrac=Rd(Pll,0xc)&0xffffff,prim=Rd(Pll,0x10);
++    ULONG ctrl=Rd(Clocks,0x10),div=Rd(Clocks,0x14)&0xffffff;
++    ULONG refdiv=cs&0x3f,div1=(prim>>16)&7,div2=(prim>>12)&7;
++    BddTrace(206,STATUS_SUCCESS,cs,prim);BddTrace(207,STATUS_SUCCESS,ctrl,div);
++    if(!(cs&0x80000000u)||!(ctrl&(1u<<11))||((ctrl>>5)&0x1f)!=2||!refdiv||!fbInt||!div1||!div2||!div)return 0;
++    ULONGLONG vco=(50000000ull*((ULONGLONG(fbInt)<<24)+fbFrac))>>24;vco/=refdiv;
++    ULONGLONG hz=vco/(ULONGLONG(div1)*div2)/div;
++    ULONG khz=static_cast<ULONG>((hz+500)/1000);
++    return khz>=20000&&khz<=100000?khz:0;
++}
++
++NTSTATUS PI5_RP1_DPI::ReadTiming(pi5display::Timing *t){
++    ULONG control=Read(DpiControl),visible=Read(DpiVisible),sync=Read(DpiSyncWidth),back=Read(DpiBackPorch),front=Read(DpiFrontPorch);
++    BddTrace(204,STATUS_SUCCESS,control,visible);BddTrace(205,STATUS_SUCCESS,sync,back);
++    if((control&DpiTimingEnables)!=DpiTimingEnables)return STATUS_NOT_SUPPORTED;
++    ULONG w=Cols(visible),h=Rows(visible),hs=Cols(sync),vs=Rows(sync),hb=Cols(back),vb=Rows(back),hf=Cols(front),vf=Rows(front);
++    // The back-porch fields include the sync pulse.
++    if(hb<=hs||vb<=vs)return STATUS_NOT_SUPPORTED;
++    RtlZeroMemory(t,sizeof(*t));
++    t->HDisplay=static_cast<uint16_t>(w);t->HSyncStart=static_cast<uint16_t>(w+hf);t->HSyncEnd=static_cast<uint16_t>(w+hf+hs);t->HTotal=static_cast<uint16_t>(w+hf+hb);
++    t->VDisplay=static_cast<uint16_t>(h);t->VSyncStart=static_cast<uint16_t>(h+vf);t->VSyncEnd=static_cast<uint16_t>(h+vf+vs);t->VTotal=static_cast<uint16_t>(h+vf+vb);
++    t->Flags=((control&DpiHsyncLow)?0u:1u)|((control&DpiVsyncLow)?0u:2u);
++    // 0 = not decodable; the caller substitutes the configured clock.
++    t->Clock=ClockKhz=ReadClockKhz();
++    return STATUS_SUCCESS;
++}
++
++NTSTATUS PI5_RP1_DPI::BuildMonitor(const pi5display::Timing &t){
++    // EDID 1.4 for an internal 6-bit digital panel with one detailed timing.
++    RtlZeroMemory(&Monitor,sizeof(Monitor));
++    auto e=Monitor.Edid;
++    static const uint8_t header[8]={0,255,255,255,255,255,255,0};RtlCopyMemory(e,header,8);
++    e[8]=0x52;e[9]=0x18;e[10]=0x01;e[11]=0x32;  // PNP id "TPX" (20,16,24 packed), product 0x3201
++    e[16]=48;e[17]=2026-1990;e[18]=1;e[19]=4;
++    e[20]=0x90;                                                            // digital, 6 bits per colour
++    e[21]=6;e[22]=5;                                                       // 6.45 x 4.84 cm, rounded
++    e[23]=120;e[24]=0x02;                                                  // gamma 2.2, preferred = native
++    static const uint8_t srgb[10]={0xee,0x91,0xa3,0x54,0x4c,0x99,0x26,0x0f,0x50,0x54};RtlCopyMemory(e+25,srgb,10);
++    for(ULONG i=38;i<54;++i)e[i]=1;
++    auto d=e+54;
++    ULONG clock=t.Clock/10,hblank=t.HTotal-t.HDisplay,vblank=t.VTotal-t.VDisplay;
++    ULONG hfp=t.HSyncStart-t.HDisplay,hsw=t.HSyncEnd-t.HSyncStart,vfp=t.VSyncStart-t.VDisplay,vsw=t.VSyncEnd-t.VSyncStart;
++    if(!clock||clock>65535||t.HDisplay>4095||hblank>4095||t.VDisplay>4095||vblank>4095||hfp>1023||hsw>1023||vfp>63||vsw>63)return STATUS_NOT_SUPPORTED;
++    d[0]=uint8_t(clock);d[1]=uint8_t(clock>>8);
++    d[2]=uint8_t(t.HDisplay);d[3]=uint8_t(hblank);d[4]=uint8_t(((t.HDisplay>>8)<<4)|(hblank>>8));
++    d[5]=uint8_t(t.VDisplay);d[6]=uint8_t(vblank);d[7]=uint8_t(((t.VDisplay>>8)<<4)|(vblank>>8));
++    d[8]=uint8_t(hfp);d[9]=uint8_t(hsw);d[10]=uint8_t(((vfp&15)<<4)|(vsw&15));
++    d[11]=uint8_t(((hfp>>8)<<6)|((hsw>>8)<<4)|((vfp>>4)<<2)|(vsw>>4));
++    d[12]=uint8_t(PI5_RP1_DPI_WIDTH_MM);d[13]=uint8_t(PI5_RP1_DPI_HEIGHT_MM);d[14]=uint8_t(((PI5_RP1_DPI_WIDTH_MM>>8)<<4)|(PI5_RP1_DPI_HEIGHT_MM>>8));
++    d[17]=uint8_t(0x18|((t.Flags&2)?4:0)|((t.Flags&1)?2:0));               // digital separate sync
++    static const char name[13]={'T','y','p','i','x','D','e','c','k',' ','L','C','D'};
++    static const char serial[13]={'R','P','1','D','P','I','-','R','G','B','6','6','6'};
++    e[75]=0xfc;RtlCopyMemory(e+77,name,13);
++    e[93]=0xff;RtlCopyMemory(e+95,serial,13);
++    e[111]=0x10;
++    uint32_t sum=0;for(ULONG i=0;i<127;++i)sum+=e[i];e[127]=uint8_t(0u-sum);
++    Monitor.Bytes=128;
++    // Parse our own EDID with the HDMI path's parser: the advertised mode is
++    // exactly what dxgkrnl will read back through QueryDeviceDescriptor.
++    if(!Monitor.Parse()||Monitor.Count!=1||!pi5display::Same(Monitor.Modes[0],t))return STATUS_DEVICE_CONFIGURATION_ERROR;
++    Monitor.Preferred=0;Timing=Monitor.Modes[0];
++    return STATUS_SUCCESS;
++}
++
++VOID PI5_RP1_DPI::QuiesceHvs(const DXGK_DEVICE_INFO *device){
++    // DPI-only boots never start an HVS output, so no Pi5Graphics code owns
++    // the display L2 controller or the pixel-valve interrupt enables. A source
++    // that firmware left pending would hold a DISP GSI high with no handler.
++    auto list=device->TranslatedResourceList;if(!list)return;
++    for(ULONG f=0;f<list->Count;++f){auto p=&list->List[f].PartialResourceList;
++        for(ULONG i=0;i<p->Count;++i){auto r=&p->PartialDescriptors[i];if(r->Type!=CmResourceTypeMemory)continue;
++            ULONGLONG start=static_cast<ULONGLONG>(r->u.Memory.Start.QuadPart);
++            if(start==HvsL2Address&&r->u.Memory.Length>=HvsL2Bytes&&!HvsL2)HvsL2=static_cast<PUCHAR>(MmMapIoSpaceEx(r->u.Memory.Start,HvsL2Bytes,PAGE_READWRITE|PAGE_NOCACHE));
++            for(ULONG pv=0;pv<2;++pv)if(start==HvsPvAddress[pv]&&r->u.Memory.Length>=HvsPvBytes&&!HvsPv[pv])
++                HvsPv[pv]=static_cast<PUCHAR>(MmMapIoSpaceEx(r->u.Memory.Start,HvsPvBytes,PAGE_READWRITE|PAGE_NOCACHE));
++        }}
++    if(HvsL2){SavedL2Mask=Rd(HvsL2,0x0c);BddTrace(212,STATUS_SUCCESS,Rd(HvsL2,0),SavedL2Mask);Wr(HvsL2,0x10,MAXULONG);}
++    for(ULONG pv=0;pv<2;++pv)if(HvsPv[pv]){
++        SavedPvIrq[pv]=Rd(HvsPv[pv],0x24);ULONG status=Rd(HvsPv[pv],0x28);
++        BddTrace(213,STATUS_SUCCESS,(pv<<31)|SavedPvIrq[pv],status);
++        Wr(HvsPv[pv],0x24,0);if(status)Wr(HvsPv[pv],0x28,status);
++    }
++    HvsMasked=TRUE;
++}
++VOID PI5_RP1_DPI::RestoreHvs(){
++    if(HvsMasked){
++        for(ULONG pv=0;pv<2;++pv)if(HvsPv[pv])Wr(HvsPv[pv],0x24,SavedPvIrq[pv]);
++        if(HvsL2){Wr(HvsL2,0x10,MAXULONG);Wr(HvsL2,0x14,~SavedL2Mask);(void)Rd(HvsL2,0x0c);}
++        HvsMasked=FALSE;
++    }
++    if(HvsL2){MmUnmapIoSpace(HvsL2,HvsL2Bytes);HvsL2=nullptr;}
++    for(auto&pv:HvsPv)if(pv){MmUnmapIoSpace(pv,HvsPvBytes);pv=nullptr;}
++}
++
++ULONGLONG PI5_RP1_DPI::ScanAddress(ULONG index) const {
++    return index<2&&DirectPixels[index]?DirectAddresses[index]:BufferPhysical+ULONGLONG(index&1)*FrameBytes;
++}
++PHYSICAL_ADDRESS PI5_RP1_DPI::Address() const {
++    PHYSICAL_ADDRESS a;a.QuadPart=static_cast<LONGLONG>(Buffer?ScanAddress(static_cast<ULONG>(Front)):0);return a;
++}
++VOID PI5_RP1_DPI::WriteAddress(ULONGLONG address){
++    // Pixels written by the CPU through a write-combined mapping, or by V3D,
++    // must reach DRAM before RP1 can fetch them over non-coherent PCIe.
++    KeMemoryBarrier();__dsb(_ARM64_BARRIER_SY);
++    Write(DpiAddressHigh,static_cast<ULONG>(address>>32));
++    Write(DpiAddressLow,static_cast<ULONG>(address)); // latched at the next frame start
++    // Clear a DMA_READY that precedes this write. A frame start between the
++    // write and this clear only delays the reported completion by one frame;
++    // it can never report a flip that has not been latched.
++    Write(DpiIrqFlags,DpiDmaReady);
++}
++BOOLEAN PI5_RP1_DPI::WaitLatched(ULONGLONG address,ULONG frames){
++    PAGED_CODE();UNREFERENCED_PARAMETER(address);
++    ULONG periodMs=Timing.Clock?static_cast<ULONG>((ULONGLONG(Timing.HTotal)*Timing.VTotal+Timing.Clock-1)/Timing.Clock)+1:20;
++    if(!FlagMode){Delay(periodMs*(frames+1));return TRUE;}
++    ULONGLONG deadline=KeQueryInterruptTime()+ULONGLONG(periodMs)*(frames+1)*10000;
++    do{if(Read(DpiIrqFlags)&DpiDmaReady)return TRUE;Delay(1);}while(KeQueryInterruptTime()<deadline);
++    return (Read(DpiIrqFlags)&DpiDmaReady)!=0;
++}
++
++NTSTATUS PI5_RP1_DPI::Start(const DXGK_DEVICE_INFO *device,const DXGKRNL_INTERFACE *dxgk,
++                            const DXGK_DISPLAY_INFORMATION *display,const PI5_RP1_DPI_CONFIG &config){
++    PAGED_CODE();
++    if(Owned||!device||!dxgk||!display)return STATUS_INVALID_DEVICE_STATE;
++    Dxgk=dxgk;OriginalDisplay=*display;DmaLimit=config.DmaLimit;Blanking=config.Blanking;
++    PollUs=config.PollMicroseconds<500?500:config.PollMicroseconds>8000?8000:config.PollMicroseconds;
++    Front=0;Pending=-1;PendingArmed=0;PendingCompletion=nullptr;LogicalAddress=0;Fault=0;Enabled=0;RefreshWaiters=0;
++    RtlZeroMemory(DirectPixels,sizeof(DirectPixels));RtlZeroMemory(DirectAddresses,sizeof(DirectAddresses));DirectSegment=nullptr;
++    KeInitializeEvent(&RefreshWake,SynchronizationEvent,FALSE);
++    LARGE_INTEGER frequency;KeQueryPerformanceCounter(&frequency);QpcFrequency=frequency.QuadPart;
++    PostAddress=static_cast<ULONGLONG>(display->PhysicAddress.QuadPart);
++    NTSTATUS s=Map(config);
++    if(s!=STATUS_SUCCESS)return BddTrace(200,s);
++    BOOLEAN switched=FALSE;
++    {
++        ChipId=Rd(Sysinfo,0);
++        if((ChipId&0x0fffffffu)!=0x1927u||Rd(Cfg,VideoOutBlockId)!=VideoOutBlockValue){s=BddTrace(200,STATUS_DEVICE_CONFIGURATION_ERROR,ChipId,Rd(Cfg,VideoOutBlockId));goto Fail;}
++        ULONG control=Read(DpiControl);
++        ULONGLONG scanout=(ULONGLONG(Read(DpiAddressHigh))<<32)|Read(DpiAddressLow);
++        BddTrace(201,STATUS_SUCCESS,control,static_cast<ULONG>(scanout));
++        if((control&(DpiArm|DpiAutoRepeat))!=(DpiArm|DpiAutoRepeat)||scanout!=PostAddress){s=BddTrace(202,STATUS_DEVICE_CONFIGURATION_ERROR,static_cast<ULONG>(scanout>>32),display->PhysicAddress.LowPart);goto Fail;}
++        ULONG visible=Read(DpiVisible);
++        if(Cols(visible)!=display->Width||Rows(visible)!=display->Height||Read(DpiStride)!=display->Pitch||((Read(DpiRgbSize)>>16)&3)!=3){
++            s=BddTrace(203,STATUS_DEVICE_CONFIGURATION_ERROR,visible,Read(DpiStride));goto Fail;}
++        pi5display::Timing t={};s=ReadTiming(&t);if(s!=STATUS_SUCCESS){BddTrace(217,s);goto Fail;}
++        if(!t.Clock)t.Clock=config.FallbackClockKhz;
++        t.Clock=(t.Clock+5)/10*10; // EDID detailed timings carry 10 kHz units
++        t.VRefresh=static_cast<uint16_t>((ULONGLONG(t.Clock)*1000+ULONG(t.HTotal)*t.VTotal/2)/(ULONG(t.HTotal)*t.VTotal));
++        s=BuildMonitor(t);if(s!=STATUS_SUCCESS){BddTrace(218,s,t.Clock,t.HTotal);goto Fail;}
++        Width=Timing.HDisplay;Height=Timing.VDisplay;Pitch=pi5display::Pitch(Timing);
++        FrameBytes=pi5display::FrameBytes(Timing);
++        FrameTicks=static_cast<LONGLONG>((ULONGLONG(QpcFrequency)*Timing.HTotal*Timing.VTotal)/(ULONGLONG(Timing.Clock)*1000));
++    }
++    {
++        PHYSICAL_ADDRESS low={},high,boundary={};high.QuadPart=static_cast<LONGLONG>(DmaLimit);
++        Buffer=static_cast<PUCHAR>(MmAllocateContiguousMemorySpecifyCache(SIZE_T(FrameBytes)*2,low,high,boundary,MmWriteCombined));
++        if(!Buffer){s=BddTrace(208,STATUS_INSUFFICIENT_RESOURCES,FrameBytes);goto Fail;}
++        BufferPhysical=static_cast<ULONGLONG>(MmGetPhysicalAddress(Buffer).QuadPart);
++        PostBuffer=static_cast<volatile ULONG*>(MmMapIoSpaceEx(display->PhysicAddress,SIZE_T(display->Pitch)*Height,PAGE_READWRITE|PAGE_WRITECOMBINE));
++        if(!PostBuffer){s=BddTrace(209,STATUS_INSUFFICIENT_RESOURCES);goto Fail;}
++        // Both private frames start as an exact copy of the firmware picture,
++        // so redirecting the DMA is not visible on the panel.
++        for(ULONG frame=0;frame<2;++frame)for(ULONG y=0;y<Height;++y){
++            auto row=reinterpret_cast<volatile ULONG*>(Buffer+SIZE_T(frame)*FrameBytes+SIZE_T(y)*Pitch);
++            for(ULONG x=0;x<Width;++x)row[x]=PostBuffer[SIZE_T(y)*display->Pitch/4+x];
++        }
++    }
++    SavedIrqEnable=Read(DpiIrqEnable);SavedOmask=Read(DpiOmask);
++    if(config.MaskHvsIrq)QuiesceHvs(device);
++    // Local DPI interrupt sources only. RP1 routes source 49 (VIDEO_OUT) to
++    // the GIC only when its MSIX_CFG entry is enabled, which firmware and the
++    // Pi5Rp1 lease table never do; the flags are polled.
++    Write(DpiIrqEnable,DpiDmaReady|DpiUnderflow);
++    Write(DpiIrqFlags,DpiDmaReady|DpiUnderflow|DpiFrameStart|DpiAfifoEmpty);
++    Write(DpiStride,Pitch);
++    WriteAddress(BufferPhysical);switched=TRUE;
++    FlagMode=1;
++    if(!WaitLatched(BufferPhysical,3)){
++        // No DMA_READY edge: fall back to a free-running timer derived from the
++        // programmed timing. A flip is then reported complete two frames later.
++        FlagMode=0;BddTrace(210,STATUS_IO_TIMEOUT,Read(DpiIrqFlags),Read(DpiStatus));
++        Delay(60);
++    }
++    BddTrace(211,STATUS_SUCCESS,FlagMode,Read(DpiPanics));
++    InterlockedExchange64(&LastFrame,KeQueryPerformanceCounter(nullptr).QuadPart);
++    Timer=ExAllocateTimer(PollTimer,this,EX_TIMER_HIGH_RESOLUTION);
++    if(!Timer)Timer=ExAllocateTimer(PollTimer,this,0);
++    if(!Timer){s=BddTrace(215,STATUS_INSUFFICIENT_RESOURCES);goto Fail;}
++    InterlockedExchange(&Owned,1);
++    (void)ExSetTimer(Timer,-LONGLONG(PollUs)*10,LONGLONG(PollUs)*10,nullptr);
++    BddTrace(220,STATUS_SUCCESS,(Width<<16)|Height,Timing.Clock);
++    return STATUS_SUCCESS;
++Fail:
++    if(switched){WriteAddress(PostAddress);(void)WaitLatched(PostAddress,3);Write(DpiIrqEnable,SavedIrqEnable);}
++    RestoreHvs();
++    if(PostBuffer){MmUnmapIoSpace(const_cast<ULONG*>(PostBuffer),SIZE_T(OriginalDisplay.Pitch)*OriginalDisplay.Height);PostBuffer=nullptr;}
++    // Keep a frame RP1 may still be fetching rather than freeing it.
++    if(Buffer&&!switched){MmFreeContiguousMemory(Buffer);}
++    Buffer=nullptr;
++    Unmap();
++    return s;
++}
++
++VOID PI5_RP1_DPI::PollTimer(PEX_TIMER,PVOID context){
++    auto self=static_cast<PI5_RP1_DPI*>(context);
++    if(!self->Owned)return;
++    BOOLEAN called=FALSE;
++    (void)self->Dxgk->DxgkCbSynchronizeExecution(self->Dxgk->DeviceHandle,SynchronizePoll,self,0,&called);
++}
++BOOLEAN PI5_RP1_DPI::SynchronizePoll(PVOID context){
++    auto self=static_cast<PI5_RP1_DPI*>(context);
++    if(!self->Owned||!self->Dpi)return TRUE;
++    InterlockedIncrement(&self->Polls);
++    ULONG flags=self->Read(DpiIrqFlags)&(DpiDmaReady|DpiUnderflow|DpiFrameStart|DpiAfifoEmpty);
++    if(flags)self->Write(DpiIrqFlags,flags);
++    if(flags&DpiUnderflow)InterlockedIncrement(&self->Underflows);
++    LONGLONG now=KeQueryPerformanceCounter(nullptr).QuadPart,last=InterlockedCompareExchange64(&self->LastFrame,0,0);
++    bool frame;
++    if(self->FlagMode){frame=(flags&DpiDmaReady)!=0;if(frame)InterlockedExchange64(&self->LastFrame,now);}
++    else{
++        frame=self->FrameTicks&&now-last>=self->FrameTicks;
++        if(frame)InterlockedExchange64(&self->LastFrame,now-last>=2*self->FrameTicks?now:last+self->FrameTicks);
++    }
++    if(!frame)return TRUE;
++    LONG frames=InterlockedIncrement(&self->Frames);
++    BOOLEAN completed=FALSE;
++    if(self->Pending>=0&&self->PendingArmed&&(self->FlagMode||frames-self->PendingFrame>=2)){
++        InterlockedExchange(&self->Front,self->Pending);InterlockedExchange64(&self->LogicalAddress,self->PendingAddress);
++        auto completion=self->PendingCompletion;self->PendingCompletion=nullptr;
++        if(completion)completion(self->CompletionContext,self->CompletionFence);
++        self->PendingArmed=0;InterlockedExchange(&self->Pending,-1);completed=TRUE;
++    }
++    if(self->Enabled){
++        DXGKARGCB_NOTIFY_INTERRUPT_DATA data={};
++        data.InterruptType=DXGK_INTERRUPT_CRTC_VSYNC;data.CrtcVsync.VidPnTargetId=PI5_RP1_DPI_TARGET;
++        data.CrtcVsync.PhysicalAddress.QuadPart=InterlockedCompareExchange64(&self->LogicalAddress,0,0);
++        self->Dxgk->DxgkCbNotifyInterrupt(self->Dxgk->DeviceHandle,&data);
++        InterlockedIncrement(&self->Notified);
++    }
++    if(self->Enabled||self->RefreshWaiters||completed)self->Dxgk->DxgkCbQueueDpc(self->Dxgk->DeviceHandle);
++    return TRUE;
++}
++VOID PI5_RP1_DPI::RefreshDpc(){
++    if(RefreshWaiters)KeSetEvent(&RefreshWake,IO_NO_INCREMENT,FALSE);
++}
++NTSTATUS PI5_RP1_DPI::Control(DXGK_INTERRUPT_TYPE type,BOOLEAN enable){
++    PAGED_CODE();
++    if(type!=DXGK_INTERRUPT_CRTC_VSYNC)return STATUS_NOT_SUPPORTED;
++    if(!Owned)return STATUS_DEVICE_NOT_READY;
++    if(!enable){NTSTATUS drained=DrainFlips();if(drained!=STATUS_SUCCESS)return drained;}
++    InterlockedIncrement(&ControlCalls);InterlockedExchange(&Enabled,!!enable);
++    return STATUS_SUCCESS;
++}
++NTSTATUS PI5_RP1_DPI::WaitForRefresh(ULONG count){
++    PAGED_CODE();
++    if(count>4||!Owned)return STATUS_INVALID_PARAMETER;
++    if(!count)return STATUS_SUCCESS;
++    LONG first=InterlockedCompareExchange(&Frames,0,0);
++    ULONGLONG deadline=KeQueryInterruptTime()+2500000+ULONGLONG(count)*400000;
++    InterlockedIncrement(&RefreshWaiters);NTSTATUS status=STATUS_SUCCESS;
++    for(;;){
++        KeClearEvent(&RefreshWake);
++        if(InterlockedCompareExchange(&Frames,0,0)-first>=static_cast<LONG>(count))break;
++        ULONGLONG now=KeQueryInterruptTime();if(now>=deadline){status=STATUS_IO_TIMEOUT;break;}
++        LARGE_INTEGER timeout;timeout.QuadPart=-static_cast<LONGLONG>(deadline-now);
++        NTSTATUS waited=KeWaitForSingleObject(&RefreshWake,Executive,KernelMode,FALSE,&timeout);
++        if(waited!=STATUS_SUCCESS&&waited!=STATUS_TIMEOUT){status=waited;break;}
++    }
++    InterlockedDecrement(&RefreshWaiters);return status;
++}
++NTSTATUS PI5_RP1_DPI::WaitForFlip(){
++    PAGED_CODE();
++    if(!Owned)return STATUS_INVALID_DEVICE_STATE;
++    if(InterlockedCompareExchange(&Pending,0,0)<0)return STATUS_SUCCESS;
++    ULONGLONG deadline=KeQueryInterruptTime()+2500000;
++    InterlockedIncrement(&RefreshWaiters);NTSTATUS status=STATUS_SUCCESS;
++    for(;;){
++        KeClearEvent(&RefreshWake);
++        if(InterlockedCompareExchange(&Pending,0,0)<0)break;
++        ULONGLONG now=KeQueryInterruptTime();if(now>=deadline){status=STATUS_IO_TIMEOUT;break;}
++        LARGE_INTEGER timeout;timeout.QuadPart=-static_cast<LONGLONG>(deadline-now);
++        NTSTATUS waited=KeWaitForSingleObject(&RefreshWake,Executive,KernelMode,FALSE,&timeout);
++        if(waited!=STATUS_SUCCESS&&waited!=STATUS_TIMEOUT){status=waited;break;}
++    }
++    InterlockedDecrement(&RefreshWaiters);
++    if(status==STATUS_IO_TIMEOUT)BddTrace(216,status,static_cast<ULONG>(Polls),static_cast<ULONG>(Frames));
++    return status;
++}
++ULONG PI5_RP1_DPI::Scanline() const {
++    // No scanline register is known for the DPI DMA. Estimate from the time
++    // since the last observed frame start (DMA_READY); good to one poll period.
++    if(!Owned||!FrameTicks)return Height;
++    LONGLONG elapsed=KeQueryPerformanceCounter(nullptr).QuadPart-InterlockedCompareExchange64(const_cast<volatile LONG64*>(&LastFrame),0,0);
++    if(elapsed<0||elapsed>=FrameTicks)return Height;
++    ULONG line=static_cast<ULONG>((ULONGLONG(elapsed)*Timing.VTotal)/ULONGLONG(FrameTicks));
++    return line<Height?line:Height;
++}
++VOID PI5_RP1_DPI::Signal(D3DKMDT_VIDEO_SIGNAL_INFO *signal) const {TimingSignal(Timing,signal);}
++VOID PI5_RP1_DPI::ModeSignal(ULONG index,D3DKMDT_VIDEO_SIGNAL_INFO *signal) const {TimingSignal(Monitor.Modes[index<Monitor.Count?index:0],signal);}
++LONG PI5_RP1_DPI::FindMode(const D3DKMDT_VIDEO_SIGNAL_INFO &signal) const {
++    for(ULONG i=0;i<Monitor.Count;++i){const auto&t=Monitor.Modes[i];
++        if(signal.ActiveSize.cx==t.HDisplay&&signal.ActiveSize.cy==t.VDisplay&&signal.TotalSize.cx==t.HTotal&&signal.TotalSize.cy==t.VTotal&&
++           signal.PixelRate==ULONGLONG(t.Clock)*1000&&signal.ScanLineOrdering==D3DDDI_VSSLO_PROGRESSIVE)return static_cast<LONG>(i);}
++    return -1;
++}
++NTSTATUS PI5_RP1_DPI::SetMode(ULONG index,DXGK_DISPLAY_INFORMATION *display){
++    PAGED_CODE();
++    // The panel has one mode and it is already running: nothing to program.
++    if(!Owned||index>=Monitor.Count||!display)return STATUS_INVALID_PARAMETER;
++    display->Width=Width;display->Height=Height;display->Pitch=Pitch;display->PhysicAddress=Address();
++    return STATUS_SUCCESS;
++}
++NTSTATUS PI5_RP1_DPI::Descriptor(ULONG offset,ULONG bytes,PVOID buffer) const {
++    if(!Monitor.Bytes)return STATUS_GRAPHICS_CHILD_DESCRIPTOR_NOT_SUPPORTED;
++    if(offset>=Monitor.Bytes)return STATUS_MONITOR_NO_MORE_DESCRIPTOR_DATA;
++    if(!buffer||!bytes)return STATUS_INVALID_PARAMETER;
++    RtlZeroMemory(buffer,bytes);RtlCopyMemory(buffer,Monitor.Edid+offset,min(bytes,Monitor.Bytes-offset));return STATUS_SUCCESS;
++}
++NTSTATUS PI5_RP1_DPI::AttachDirectSegment(PVOID memory,PHYSICAL_ADDRESS physical,ULONG bytes){
++    PAGED_CODE();
++    // RP1 fetches through PCIe; firmware maps the inbound window 1:1 and the
++    // firmware framebuffer (< 3 GiB) proved that path. Accept the WDDM segment
++    // only inside the configured DMA limit.
++    ULONGLONG base=static_cast<ULONGLONG>(physical.QuadPart);
++    if(!Owned||!memory||!bytes||(base&4095)||bytes<FrameBytes||base+bytes-1>DmaLimit||base+bytes<base){
++        return BddTrace(214,STATUS_NOT_SUPPORTED,physical.HighPart,physical.LowPart);}
++    DirectSegment=static_cast<PUCHAR>(memory);DirectBase=base;DirectBytes=bytes;
++    return STATUS_SUCCESS;
++}
++VOID PI5_RP1_DPI::PublishPendingFlip(){
++    if(!Owned||Pending<0||PendingArmed)return;
++    WriteAddress(ScanAddress(static_cast<ULONG>(Pending)));
++    PendingFrame=Frames;PendingArmed=1;
++}
++NTSTATUS PI5_RP1_DPI::QueueDirectScanout(ULONGLONG offset){
++    // Interrupt-synchronized (or at DIRQL): register writes only.
++    if(!Owned||!DirectSegment||Pending>=0)return STATUS_INVALID_DEVICE_STATE;
++    if((offset&4095)||offset>DirectBytes||FrameBytes>DirectBytes-offset)return STATUS_INVALID_PARAMETER;
++    ULONG index=1u-static_cast<ULONG>(Front);
++    DirectPixels[index]=DirectSegment+offset;DirectAddresses[index]=DirectBase+offset;
++    InterlockedIncrement(&Presents);
++    PendingCompletion=nullptr;PendingAddress=static_cast<LONGLONG>(offset);
++    InterlockedExchange(&Pending,static_cast<LONG>(index));PendingArmed=0;
++    PublishPendingFlip();return STATUS_SUCCESS;
++}
++BOOLEAN PI5_RP1_DPI::SynchronizeFlip(PVOID context){
++    auto request=static_cast<FlipRequest*>(context);auto self=request->Self;
++    request->Status=STATUS_INVALID_DEVICE_STATE;
++    if(!self->Owned||self->Pending>=0||!self->FrameBytes)return TRUE;
++    ULONG index=request->Offset/self->FrameBytes;
++    if(request->Offset%self->FrameBytes||index>1||index!=(request->Flip?1u-static_cast<ULONG>(self->Front):static_cast<ULONG>(self->Front)))return TRUE;
++    if(request->Flip){
++        self->DirectPixels[index]=nullptr; // the copy path renders into our own frame
++        self->PendingCompletion=request->Completion;self->CompletionContext=request->Context;self->CompletionFence=request->Fence;
++        self->PendingAddress=request->Address;InterlockedExchange(&self->Pending,static_cast<LONG>(index));self->PendingArmed=0;
++        if(!request->NoWait)self->PublishPendingFlip();
++    }else InterlockedExchange64(&self->LogicalAddress,request->Address);
++    request->Status=STATUS_SUCCESS;return TRUE;
++}
++BOOLEAN PI5_RP1_DPI::SynchronizeCancelCompletion(PVOID context){static_cast<PI5_RP1_DPI*>(context)->PendingCompletion=nullptr;return TRUE;}
++NTSTATUS PI5_RP1_DPI::PrepareScanout(BOOLEAN flip,ULONG *offset){
++    PAGED_CODE();
++    if(!offset||!FrameBytes)return STATUS_INVALID_PARAMETER;
++    NTSTATUS status=WaitForFlip();if(status!=STATUS_SUCCESS)return status;
++    *offset=(flip?1u-static_cast<ULONG>(Front):static_cast<ULONG>(Front))*FrameBytes;return STATUS_SUCCESS;
++}
++NTSTATUS PI5_RP1_DPI::CommitScanout(ULONG offset,LONGLONG address,BOOLEAN flip,BOOLEAN noWait,ULONG interval,
++                                    FLIP_COMPLETION completion,PVOID context,ULONG fence){
++    PAGED_CODE();
++    if(!FrameBytes||interval>4||(noWait&&interval>1)||(completion&&(!flip||noWait||interval!=1)))return STATUS_INVALID_PARAMETER;
++    FlipRequest request={this,offset,address,flip,noWait,STATUS_UNSUCCESSFUL,completion,context,fence};BOOLEAN called=FALSE;
++    NTSTATUS status=Dxgk->DxgkCbSynchronizeExecution(Dxgk->DeviceHandle,SynchronizeFlip,&request,0,&called);
++    if(status!=STATUS_SUCCESS)return status;if(request.Status!=STATUS_SUCCESS)return request.Status;
++    if(flip&&!noWait){status=WaitForFlip();if(status!=STATUS_SUCCESS){
++        (void)Dxgk->DxgkCbSynchronizeExecution(Dxgk->DeviceHandle,SynchronizeCancelCompletion,this,0,&called);return status;}
++        if(interval>1)return WaitForRefresh(interval-1);}
++    return STATUS_SUCCESS;
++}
++VOID PI5_RP1_DPI::ClearFramebuffers(){
++    if(!Buffer)return;
++    for(ULONG frame=0;frame<2;++frame){auto pixels=static_cast<volatile ULONG*>(FramebufferAt(frame));
++        for(ULONG y=0;y<Height;++y)for(ULONG x=0;x<Pitch/4;++x)pixels[SIZE_T(y)*Pitch/4+x]=0;}
++    KeMemoryBarrier();
++}
++VOID PI5_RP1_DPI::Visibility(BOOLEAN visible){
++    // Keep timing and DMA running; mask the RGB outputs instead (no blanking
++    // control exists on this path, and DWM's primary must not be cleared).
++    if(Owned&&Blanking&&Dpi)Write(DpiOmask,visible?SavedOmask:0);
++}
++NTSTATUS PI5_RP1_DPI::Presented(ULONG width,ULONG height){
++    UNREFERENCED_PARAMETER(width);UNREFERENCED_PARAMETER(height);
++    if(Fault||!Owned||!Buffer)return STATUS_DEVICE_HARDWARE_ERROR;
++    InterlockedIncrement(&Presents);return STATUS_SUCCESS;
++}
++VOID PI5_RP1_DPI::Snapshot(PI5_DISPLAY_STATUS *out){
++    // Reuses the HDMI diagnostic layout; field meanings are listed in
++    // scripts/cm5_windows/gpu/dpi_target/README.md.
++    RtlZeroMemory(out,sizeof(*out));out->Magic=PI5_DISPLAY_QUERY_MAGIC;out->Version=PI5_DISPLAY_QUERY_VERSION;out->Debug=DBG;
++    out->Owned=Owned;out->Fault=Fault;out->ClockMask=FlagMode;out->Irqs=static_cast<ULONG>(Frames);out->Notified=static_cast<ULONG>(Notified);
++    out->Width=Width;out->Height=Height;out->Pitch=Pitch;out->OldHead=static_cast<ULONG>(PostAddress);out->OwnHead=PI5_RP1_DPI_TARGET;
++    out->ControlCalls=static_cast<ULONG>(ControlCalls);out->LastEnable=static_cast<ULONG>(Enabled);out->Reserved=Timing.Clock*1000;
++    out->Frame=static_cast<ULONG>(Polls);out->Scanline=Scanline();
++    out->ScanoutAddress=Buffer?static_cast<ULONGLONG>(Address().QuadPart):0;out->AllocationBytes=FrameBytes*2;out->Presents=static_cast<ULONG>(Presents);
++    out->SourceWidth=Width;out->SourceHeight=Height;out->Reserved2=ChipId;
++    if(Dpi){
++        out->Head=Read(DpiAddressLow);out->Active=Read(DpiAddressHigh);
++        out->PvControl=Read(DpiControl);out->PvVideo=Read(DpiStatus);out->PvIntEnable=Read(DpiIrqEnable);out->PvIntStatus=Read(DpiIrqFlags);
++        const ULONG regs[8]={DpiStride,DpiVisible,DpiSyncWidth,DpiBackPorch,DpiFrontPorch,DpiPanics,DpiQos,DpiOmask};
++        for(ULONG i=0;i<8;++i)out->List[i]=Read(regs[i]);
++    }
++    out->List[8]=static_cast<ULONG>(Underflows);out->List[9]=PollUs;
++    if(Buffer&&Owned){auto pixels=static_cast<volatile ULONG*>(Framebuffer());
++        for(ULONG i=0;i<4;++i){ULONG x=(i&1)?Width*3/4:Width/4,y=(i&2)?Height*3/4:Height/4;out->Samples[i]=pixels[SIZE_T(y)*(Pitch/4)+x];}}
++}
++#if DBG
++NTSTATUS PI5_RP1_DPI::CheckFlips(){
++    for(ULONG i=0;i<2;++i){ULONG offset=0;NTSTATUS status=PrepareScanout(TRUE,&offset);if(status!=STATUS_SUCCESS)return status;
++        status=CommitScanout(offset,0,TRUE,FALSE,1,nullptr,nullptr,0);if(status!=STATUS_SUCCESS)return status;}
++    return Front==0?STATUS_SUCCESS:STATUS_DATA_ERROR;
++}
++#endif
++BOOLEAN PI5_RP1_DPI::SynchronizeStop(PVOID context){
++    auto self=static_cast<PI5_RP1_DPI*>(context);
++    self->Pending=-1;self->PendingArmed=0;self->PendingCompletion=nullptr;self->Enabled=0;self->RefreshWaiters=0;
++    InterlockedExchange(&self->Owned,0);return TRUE;
++}
++NTSTATUS PI5_RP1_DPI::Stop(){
++    PAGED_CODE();
++    if(Owned){
++        (void)DrainFlips();
++        // Stop polling first; the timer callback may be running right now.
++        if(Timer){ExCancelTimer(Timer,nullptr);ExDeleteTimer(Timer,TRUE,TRUE,nullptr);Timer=nullptr;}
++        BOOLEAN called=FALSE;
++        (void)Dxgk->DxgkCbSynchronizeExecution(Dxgk->DeviceHandle,SynchronizeStop,this,0,&called);
++        InterlockedExchange(&Owned,0);
++        // Hand the firmware framebuffer back with the last picture in it, then
++        // point the DMA at it again (the next owner is Basic Display).
++        if(PostBuffer&&Buffer){
++            auto pixels=static_cast<volatile ULONG*>(Framebuffer());
++            for(ULONG y=0;y<Height;++y)for(ULONG x=0;x<Width;++x)
++                PostBuffer[SIZE_T(y)*OriginalDisplay.Pitch/4+x]=pixels[SIZE_T(y)*Pitch/4+x];
++        }
++        Write(DpiOmask,SavedOmask);
++        Write(DpiStride,OriginalDisplay.Pitch);
++        WriteAddress(PostAddress);
++        BOOLEAN latched=WaitLatched(PostAddress,4);
++        Write(DpiIrqEnable,SavedIrqEnable);
++        BddTrace(221,latched?STATUS_SUCCESS:STATUS_IO_TIMEOUT,static_cast<ULONG>(Frames),static_cast<ULONG>(Underflows));
++        // Free our frames only once RP1 is known to fetch the firmware buffer.
++        if(Buffer&&latched){Delay(40);MmFreeContiguousMemory(Buffer);}
++        Buffer=nullptr;
++    }
++    RestoreHvs();
++    if(PostBuffer){MmUnmapIoSpace(const_cast<ULONG*>(PostBuffer),SIZE_T(OriginalDisplay.Pitch)*OriginalDisplay.Height);PostBuffer=nullptr;}
++    DirectSegment=nullptr;DirectBytes=0;RtlZeroMemory(DirectPixels,sizeof(DirectPixels));
++    Unmap();
++    return STATUS_SUCCESS;
++}
+diff --git a/pi5-graphics/display/pi5-rp1-dpi.hxx b/pi5-graphics/display/pi5-rp1-dpi.hxx
+new file mode 100644
+index 0000000..f5a3cb6
+--- /dev/null
++++ b/pi5-graphics/display/pi5-rp1-dpi.hxx
+@@ -0,0 +1,127 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent */
++// RP1 DPI as a WDDM display target (TypixDeck extension of Pi5Graphics).
++//
++// The firmware (rpi5-uefi + TypixDeck RP1 DPI GOP patch) leaves the RP1 DPI
++// block running: PLL_VIDEO/CLK_DPI programmed, GPIO0-9/12-17/20-25 on DPI,
++// GPIO18 backlight high, DMA in AUTO_REPEAT over a firmware framebuffer. This
++// class adopts that running output; it never reprograms clocks, pads or
++// timings. It only rewrites the DMA address (flip), the IRQ enable/flags
++// registers and, for source visibility, the output mask.
++//
++// Register layout: RP1 BAR1 + 0x140000 VIDEO_OUT_CFG, + 0x148000 DPI DMA,
++// + 0x1c000 CLOCKS_VIDEO, + 0x28000 PLL_VIDEO (read only here). Field
++// definitions were taken from the public rp1 DPI hardware description (used
++// as documentation only) and the TypixDeck UEFI patch 0002-rp1-dpi-gop.
++#pragma once
++#include "pi5-display-abi.h"
++#include "pi5-display-modes.h"
++
++struct PI5_RP1_DPI_CONFIG {
++    ULONG Enabled;          // Parameters\Rp1Dpi (default 1)
++    ULONG PollMicroseconds; // Parameters\Rp1DpiPollUs (default 2000, 500..8000)
++    ULONG MaskHvsIrq;       // Parameters\Rp1DpiMaskHvsIrq (default 1)
++    ULONG FallbackClockKhz; // Parameters\Rp1DpiClockKhz (default 53000)
++    ULONG Blanking;         // Parameters\Rp1DpiBlank (default 1): OMASK=0 while invisible
++    ULONGLONG Bar1;         // Parameters\Rp1Bar1High/Low (default 0x1F_0000_0000)
++    ULONGLONG DmaLimit;     // Parameters\Rp1DpiDmaLimitMB (default 3072 -> 0xBFFFFFFF)
++};
++
++// Synthetic EDID panel identity. Active area from the HD317001C40 drawing
++// measurement (docs/freeplay_cm3_clone_research_2026-09.md:310): 64.51 x 48.38 mm.
++#define PI5_RP1_DPI_WIDTH_MM  65u
++#define PI5_RP1_DPI_HEIGHT_MM 48u
++#define PI5_RP1_DPI_TARGET    2u
++
++class PI5_RP1_DPI {
++public:
++    PI5_RP1_DPI() {RtlZeroMemory(this,sizeof(*this));}
++    // PASSIVE. Cheap, read-only: is a DPI DMA armed and auto-repeating?
++    static BOOLEAN Probe(const PI5_RP1_DPI_CONFIG &config,PHYSICAL_ADDRESS *scanout);
++    // PASSIVE. Adopt the running DPI output if it scans out the POST framebuffer.
++    NTSTATUS Start(const DXGK_DEVICE_INFO *device,const DXGKRNL_INTERFACE *dxgk,
++                   const DXGK_DISPLAY_INFORMATION *display,const PI5_RP1_DPI_CONFIG &config);
++    NTSTATUS Stop();
++    bool Active() const {return Owned!=0;}
++    BOOLEAN Interrupt() {return FALSE;} // no GIC line yet: vblank is polled
++    VOID RefreshDpc();
++    NTSTATUS Control(DXGK_INTERRUPT_TYPE type,BOOLEAN enable);
++    VOID Snapshot(PI5_DISPLAY_STATUS *out);
++    ULONG Scanline() const;
++    NTSTATUS WaitForRefresh(ULONG count);
++    VOID Signal(D3DKMDT_VIDEO_SIGNAL_INFO *signal) const;
++    const pi5display::Monitor &MonitorInfo() const {return Monitor;}
++    VOID ModeSignal(ULONG index,D3DKMDT_VIDEO_SIGNAL_INFO *signal) const;
++    LONG FindMode(const D3DKMDT_VIDEO_SIGNAL_INFO &signal) const;
++    NTSTATUS SetMode(ULONG index,DXGK_DISPLAY_INFORMATION *display);
++    NTSTATUS Descriptor(ULONG offset,ULONG bytes,PVOID buffer) const;
++    PVOID FramebufferAt(ULONG index) const {return index<2&&DirectPixels[index]?DirectPixels[index]:Buffer?Buffer+SIZE_T(index)*FrameBytes:nullptr;}
++    PVOID Framebuffer() const {return FramebufferAt(static_cast<ULONG>(Front));}
++    ULONG Stride() const {return Pitch;}
++    ULONG HeightPixels() const {return Height;}
++    ULONG FramebufferCount() const {return 2;}
++    PVOID ScanoutMemory() const {return Buffer;}
++    ULONG ScanoutBytes() const {return FrameBytes*2;}
++    PHYSICAL_ADDRESS Address() const;
++    NTSTATUS AttachDirectSegment(PVOID memory,PHYSICAL_ADDRESS physical,ULONG bytes);
++    NTSTATUS QueueDirectScanout(ULONGLONG offset);
++    NTSTATUS PrepareScanout(BOOLEAN flip,ULONG *offset);
++    using FLIP_COMPLETION=VOID(*)(PVOID,ULONG);
++    NTSTATUS CommitScanout(ULONG offset,LONGLONG address,BOOLEAN flip,BOOLEAN noWait,ULONG interval,
++                           FLIP_COMPLETION completion,PVOID context,ULONG fence);
++    NTSTATUS DrainFlips() {return Owned?WaitForFlip():STATUS_SUCCESS;}
++    VOID PublishPendingFlip();
++    VOID ClearFramebuffers();
++    VOID Visibility(BOOLEAN visible);
++    const DXGK_DISPLAY_INFORMATION &PostDisplay() const {return OriginalDisplay;}
++    NTSTATUS Presented(ULONG width,ULONG height);
++#if DBG
++    NTSTATUS CheckFlips();
++#endif
++private:
++    static VOID PollTimer(PEX_TIMER timer,PVOID context);
++    static BOOLEAN SynchronizePoll(PVOID context);
++    static BOOLEAN SynchronizeFlip(PVOID context);
++    static BOOLEAN SynchronizeCancelCompletion(PVOID context);
++    static BOOLEAN SynchronizeStop(PVOID context);
++    NTSTATUS Map(const PI5_RP1_DPI_CONFIG &config);
++    VOID Unmap();
++    NTSTATUS ReadTiming(pi5display::Timing *timing);
++    ULONG ReadClockKhz();
++    NTSTATUS BuildMonitor(const pi5display::Timing &timing);
++    VOID QuiesceHvs(const DXGK_DEVICE_INFO *device);
++    VOID RestoreHvs();
++    NTSTATUS WaitForFlip();
++    BOOLEAN WaitLatched(ULONGLONG address,ULONG frames);
++    ULONGLONG ScanAddress(ULONG index) const;
++    VOID WriteAddress(ULONGLONG address);
++    ULONG Read(ULONG offset) const {return READ_REGISTER_ULONG(reinterpret_cast<volatile ULONG*>(Dpi+offset));}
++    VOID Write(ULONG offset,ULONG value) {WRITE_REGISTER_ULONG(reinterpret_cast<volatile ULONG*>(Dpi+offset),value);}
++
++    const DXGKRNL_INTERFACE *Dxgk;
++    PUCHAR Dpi,Cfg,Sysinfo,Pll,Clocks;
++    PUCHAR HvsL2,HvsPv[2];
++    ULONG SavedL2Mask,SavedPvIrq[2];
++    BOOLEAN HvsMasked;
++    pi5display::Monitor Monitor;
++    pi5display::Timing Timing;
++    ULONG Width,Height,Pitch,FrameBytes,ChipId,ClockKhz,PollUs,FlagMode,Blanking;
++    ULONG SavedIrqEnable,SavedOmask;
++    ULONGLONG DmaLimit,PostAddress,BufferPhysical;
++    LONGLONG FrameTicks,QpcFrequency;
++    PUCHAR Buffer;
++    volatile ULONG *PostBuffer;
++    PUCHAR DirectSegment;
++    ULONGLONG DirectBase,DirectAddresses[2];
++    ULONG DirectBytes;
++    PVOID DirectPixels[2];
++    DXGK_DISPLAY_INFORMATION OriginalDisplay;
++    PEX_TIMER Timer;
++    KEVENT RefreshWake;
++    volatile LONG Owned,Enabled,Fault,RefreshWaiters,ControlCalls,Polls,Frames,Notified,Underflows,Presents;
++    volatile LONG Front,Pending,PendingArmed,PendingFrame;
++    volatile LONG64 LogicalAddress,LastFrame;
++    LONGLONG PendingAddress;
++    FLIP_COMPLETION PendingCompletion;
++    PVOID CompletionContext;
++    ULONG CompletionFence;
++};
+diff --git a/pi5-graphics/kmd/display.inc b/pi5-graphics/kmd/display.inc
+index 7bfb033..2204c1f 100644
+--- a/pi5-graphics/kmd/display.inc
++++ b/pi5-graphics/kmd/display.inc
+@@ -209,7 +209,7 @@ static NTSTATUS APIENTRY FullCommit(HANDLE adapter,const DXGKARG_COMMITVIDPN *re
+     UnlockGpu(a);return s;
+ }
+ static NTSTATUS APIENTRY FullControl(HANDLE adapter,DXGK_INTERRUPT_TYPE type,BOOLEAN enable){auto a=static_cast<Adapter*>(adapter);LockGpu(a);NTSTATUS s=a->display->ControlInterrupt(type,enable);UnlockGpu(a);return s;}
+-static NTSTATUS APIENTRY FullScanline(HANDLE adapter,DXGKARG_GETSCANLINE*p){auto a=static_cast<Adapter*>(adapter);if(p->VidPnTargetId>=MAX_VIEWS||!a->display->Native(p->VidPnTargetId).Active())return STATUS_INVALID_PARAMETER;ULONG line=a->display->Native(p->VidPnTargetId).Scanline();p->InVerticalBlank=line>=a->display->Native(p->VidPnTargetId).HeightPixels();p->ScanLine=p->InVerticalBlank?0:line;return STATUS_SUCCESS;}
++static NTSTATUS APIENTRY FullScanline(HANDLE adapter,DXGKARG_GETSCANLINE*p){auto a=static_cast<Adapter*>(adapter);if(p->VidPnTargetId>=MAX_CHILDREN||!a->display->Native(p->VidPnTargetId).Active())return STATUS_INVALID_PARAMETER;ULONG line=a->display->Native(p->VidPnTargetId).Scanline();p->InVerticalBlank=line>=a->display->Native(p->VidPnTargetId).HeightPixels();p->ScanLine=p->InVerticalBlank?0:line;return STATUS_SUCCESS;}
+ static NTSTATUS APIENTRY ReleasePost(PVOID adapter,D3DDDI_VIDEO_PRESENT_TARGET_ID target,DXGK_DISPLAY_INFORMATION*info){auto a=static_cast<Adapter*>(adapter);if(target>=MAX_CHILDREN||!info)return STATUS_INVALID_PARAMETER;*info=a->display->PostNative().PostDisplay();info->TargetId=a->display->m_PostTarget;a->releasePost=1;return Stop(a);}
+ static VOID APIENTRY SystemDisplayWrite(PVOID adapter,PVOID source,UINT width,UINT height,UINT stride,UINT x,UINT y){
+     auto a=static_cast<Adapter*>(adapter);BddDdiSystemDisplayWrite(a->display,source,width,height,stride,x,y);
+-- 
+2.54.0 (Apple Git-157)
+

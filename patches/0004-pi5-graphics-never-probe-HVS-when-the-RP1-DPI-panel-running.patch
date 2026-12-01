@@ -1,0 +1,43 @@
+From 4d1cb90e9be8a2439337d210394b33d82d3d75fe Mon Sep 17 00:00:00 2001
+From: TypixDeck <typixdeck@users.noreply.local>
+Date: Tue, 1 Dec 2026 07:18:45 -0400
+Subject: [PATCH] pi5-graphics: never probe HVS when the RP1 DPI panel is
+ running
+
+If the DPI DMA is armed but does not scan out the POST buffer dxgkrnl
+handed over, fail StartDevice (stage 9) instead of falling through to the
+HDMI FindPostPort path, which would read HVS registers that firmware never
+set up on a DPI boot. Basic Display keeps the panel.
+---
+ pi5-graphics/display/bdd.cxx | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/pi5-graphics/display/bdd.cxx b/pi5-graphics/display/bdd.cxx
+index 832952c..b2538ad 100644
+--- a/pi5-graphics/display/bdd.cxx
++++ b/pi5-graphics/display/bdd.cxx
+@@ -137,8 +137,8 @@ NTSTATUS BASIC_DISPLAY_DRIVER::StartDevice(_In_  DXGK_START_INFO*   pDxgkStartIn
+         // any HVS access; on such a boot firmware never set up HVS/HDMI, so the
+         // HDMI targets stay disconnected and only the panel is driven.
+         PHYSICAL_ADDRESS dpiScanout={};
+-        if(m_Rp1DpiConfig.Enabled&&PI5_RP1_DPI::Probe(m_Rp1DpiConfig,&dpiScanout)&&
+-           dpiScanout.QuadPart==m_CurrentModes[0].DispInfo.PhysicAddress.QuadPart){
++        const BOOLEAN dpiRunning=m_Rp1DpiConfig.Enabled&&PI5_RP1_DPI::Probe(m_Rp1DpiConfig,&dpiScanout);
++        if(dpiRunning&&dpiScanout.QuadPart==m_CurrentModes[0].DispInfo.PhysicAddress.QuadPart){
+             auto& panel=m_CurrentModes[0];
+             Status=m_Rp1Dpi.Start(&m_DeviceInfo,&m_DxgkInterface,&panel.DispInfo,m_Rp1DpiConfig);
+             if(Status!=STATUS_SUCCESS){RecordStart(9,Status,&panel.DispInfo);return Status;}
+@@ -157,6 +157,10 @@ NTSTATUS BASIC_DISPLAY_DRIVER::StartDevice(_In_  DXGK_START_INFO*   pDxgkStartIn
+             return STATUS_SUCCESS;
+         }
+         if(m_Rp1DpiConfig.Enabled)BddTrace(199,STATUS_NOT_FOUND,dpiScanout.LowPart,m_CurrentModes[0].DispInfo.PhysicAddress.LowPart);
++        // The DPI panel is running but not on the POST buffer we were handed:
++        // this is still a DPI boot, so firmware never set up HVS/HDMI. Fail
++        // here instead of probing HVS (Basic Display keeps the panel).
++        if(dpiRunning){RecordStart(9,STATUS_DEVICE_CONFIGURATION_ERROR,&m_CurrentModes[0].DispInfo);return STATUS_DEVICE_CONFIGURATION_ERROR;}
+     }
+     Status=PI5_DISPLAY_HW::FindPostPort(&m_DeviceInfo,&m_CurrentModes[0].DispInfo,&m_PostTarget);
+     if(Status!=STATUS_SUCCESS || m_PostTarget>=MAX_CHILDREN){RecordStart(7,Status,&m_CurrentModes[0].DispInfo);return Status==STATUS_SUCCESS?STATUS_NOT_SUPPORTED:Status;}
+-- 
+2.54.0 (Apple Git-157)
+
