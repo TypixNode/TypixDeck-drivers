@@ -76,3 +76,29 @@ arm #2 證據（遠端）：
 依你列的假設逐一排除：primary 建立／pin 正常（DWM 建出 1024×768 fmt 87 primary、SetDisplayMode 成功）；standard allocation 的 pitch／格式與 stride 4096 一致；輪詢 vsync 正常（ControlInterrupt 開關、通知送出、flip 有完成）。HDMI 路徑讀碼比對：vsync／flip 完成邏輯與 DPI 相同，差異只在 target id。
 
 另：兩次斷線分析（無 bugcheck、無 dump；第二次在 GPU 未載入、USB arm 重啟 dwc2 時，未接充電）見時間軸；第一次（armed 中）無法與硬當機區分。
+
+## 第四輪（同日）：GPU 實證與效能對比（0.1.0.1166，接充電器）
+
+測試程式在 `bench/`：`gpubench.cpp`（D3D11 FL10_0：清 1024×768＋2000 個 64×64 貼圖四邊形、分 20 次 draw；離屏＝畫到材質、每幀等完成；上屏＝視窗 Present(1)）、`apiprobe.cpp`（API 探測＋Direct2D 測試）。都在使用者的互動 session 以無觸發排程工作執行，跑完即刪。
+
+| 測試（各 20 秒） | V3D | CPU（WARP／Basic Display） | 倍數 |
+|---|---|---|---|
+| D3D11 離屏 fps（兩次） | 37.9／37.3（≈340 Mpix/s） | 18.1／18.4（≈163 Mpix/s） | ≈2.1× |
+| D3D11 離屏 整機 CPU | 33–38% | 92–93% | — |
+| D3D11 上屏 fps（兩次） | 20.5／25.5 | 16.4／18.7 | ≈1.3× |
+| D3D11 上屏 整機 CPU | 17–24% | 87–94% | — |
+| Direct2D＋DirectWrite 離屏 fps | 2.1 | 33.4 | **0.06×（V3D 慢 16 倍）** |
+| Direct2D 整機 CPU | 28.7% | 58.9% | — |
+| 移動視窗 20 秒：dwm CPU（兩次） | 23.8／28.5% | 35.6／36.5% | — |
+| 移動視窗 20 秒：整機 CPU | 16.2／16.7% | 19.4／29.7% | — |
+| WebGL Aquarium（Edge） | Edge 不肯用 V3D | 8.9 fps、CPU 100% | — |
+| Microsoft Solitaire Collection | 啟動即崩潰（XAML，0xC000027B） | 正常；標題畫面 CPU 73% | — |
+
+其他實測：
+- GPU Engine 效能計數器只有 Basic Render（WARP）的 LUID，**V3D 沒有任何計數器**，所以工作管理員看不到 V3D 使用率；V3D 有在工作的證據改看驅動 job 計數（離屏測試約 200 job/s）。
+- 上屏只有 20–25 fps、不到 vsync 57.7 Hz：Present 走 DWM 視窗合成（blt），還有額外成本。
+- `edge://gpu`：Edge 先試 V3D，`eglCreateContext ES 3.0 failed: Requested version is not supported`（ANGLE 在 FL 10_0 只提供 ES 2.0，Chromium 需要 ES 3.0，且「ES version fallback is disabled」）→ 退回 `ANGLE_D3D11_WARP`。強開 `--enable-angle-features=allowES3OnFL100 --ignore-gpu-blocklist`：GPU 行程在 V3D 上反覆失敗（`Unable to initialize SkSurface`），被關掉全部加速。結論：要瀏覽器加速，必須真的實作 FL 10_1，不能假報。
+- Solitaire：在 V3D 下兩次都在 `Windows.UI.Xaml.dll` 崩潰（WER：MoAppCrash，combase stowed E_FAIL）；disarm 後同一 App 正常。待用 debug UMD 查是哪個 D3D／D2D 呼叫失敗。
+- 期間沒有 TDR、device removed、DWM 崩潰；DDI 計數 Fault 0、SkippedDraws 0。
+
+API 支援總表見 [API_SUPPORT.md](API_SUPPORT.md)（圖表版 [api_support.html](api_support.html)）。

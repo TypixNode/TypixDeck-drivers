@@ -63,44 +63,50 @@
 
   <h2>支援表</h2>
   <div class="legend">
-    <span class="tag ok">可用</span><span class="tag maybe">應可用・待實測</span>
-    <span class="tag todo">待測</span><span class="tag no">不支援</span><span class="tag cpu">CPU 繪製</span>
+    <span class="tag ok">可用</span><span class="tag maybe">可用但慢</span><span class="tag no">不支援</span><span class="tag cpu">CPU 繪製</span>
   </div>
   <table>
     <thead><tr><th>API</th><th>狀態</th><th>依據</th><th>說明</th></tr></thead>
     <tbody>
       <tr><td class="api">Direct3D 11（FL 10_0）</td><td><span class="tag ok">可用</span></td><td class="src">實測</td>
-          <td>D3D11 經 down-level 走 D3D10 介面。桌面合成器就用它，已確認畫面由 V3D 合成送到內建屏。</td></tr>
-      <tr><td class="api">Direct3D 11（FL 10_1、11_0+）</td><td><span class="tag no">不支援</span></td><td class="src">原始碼</td>
-          <td>驅動只回報 10_0；多數新遊戲要求 11_0，無法執行。</td></tr>
-      <tr><td class="api">Direct3D 10.0</td><td><span class="tag ok">可用</span></td><td class="src">原始碼</td>
-          <td>驅動直接實作的介面。</td></tr>
-      <tr><td class="api">Direct3D 10.1</td><td><span class="tag todo">待測</span></td><td class="src">原始碼</td>
-          <td>沒有 10.1 介面，預期失敗或降到 10.0。</td></tr>
-      <tr><td class="api">Direct2D</td><td><span class="tag maybe">應可用・待實測</span></td><td class="src">推論</td>
-          <td>建在 D3D11 之上，FL 10_0 足夠；Edge、Office、檔案總管等會用到。</td></tr>
-      <tr><td class="api">DirectWrite</td><td><span class="tag maybe">應可用・待實測</span></td><td class="src">推論</td>
-          <td>文字經 Direct2D 繪製。</td></tr>
-      <tr><td class="api">WebGL 1（Edge）</td><td><span class="tag todo">待測</span></td><td class="src">—</td>
-          <td>Edge 經 ANGLE 用 D3D11，看 <code>edge://gpu</code> 是否硬體加速。</td></tr>
-      <tr><td class="api">WebGL 2（Edge）</td><td><span class="tag todo">待測</span></td><td class="src">推論</td>
-          <td>對 D3D11 的要求可能高於 FL 10_0，可能被關閉。</td></tr>
-      <tr><td class="api">Compute shader（CS 4.0）</td><td><span class="tag todo">待測</span></td><td class="src">—</td>
-          <td>FL 10_0 下是選用能力。</td></tr>
-      <tr><td class="api">Direct3D 9</td><td><span class="tag no">不支援</span></td><td class="src">原始碼</td>
-          <td>驅動沒有 D3D9 入口；很多 2000 年代遊戲與舊工具開不起來。</td></tr>
-      <tr><td class="api">Direct3D 12</td><td><span class="tag no">不支援</span></td><td class="src">架構</td>
-          <td>需要 WDDM 2.0 以上的驅動模型。</td></tr>
-      <tr><td class="api">OpenGL</td><td><span class="tag no">無硬體驅動</span></td><td class="src">架構</td>
-          <td>沒有 OpenGL ICD；微軟的相容套件建在 D3D12 上，也用不了。</td></tr>
-      <tr><td class="api">Vulkan</td><td><span class="tag no">不支援</span></td><td class="src">架構</td>
-          <td>沒有 Vulkan 驅動。</td></tr>
-      <tr><td class="api">GDI（一般視窗）</td><td><span class="tag cpu">CPU 畫・GPU 合成</span></td><td class="src">架構</td>
-          <td>WDDM 下各家顯示卡都一樣：CPU 畫視窗內容，DWM 用 GPU 合成。</td></tr>
-      <tr><td class="api">硬體影片解碼</td><td><span class="tag no">不支援</span></td><td class="src">原始碼</td>
-          <td>未實作影片介面，影片由 CPU 解碼。</td></tr>
+          <td>D3D11 經 down-level 走 D3D10 介面；桌面合成器用它。測試場景（2000 個貼圖四邊形，離屏）<b>37.6 fps，WARP 18.2 fps（約 2.1 倍）</b>；整機 CPU 33–38% vs 92–93%。</td></tr>
+      <tr><td class="api">Direct3D 11（FL 10_1、11_0+）</td><td><span class="tag no">不支援</span></td><td class="src">實測</td>
+          <td>只要求 FL 11_0 時建立失敗（<code>0x887A0004</code>）；多數新遊戲無法執行。</td></tr>
+      <tr><td class="api">Direct3D 10.0</td><td><span class="tag ok">可用</span></td><td class="src">實測</td>
+          <td><code>D3D10CreateDevice1</code> 以 FL 10_0 建立成功。</td></tr>
+      <tr><td class="api">Direct3D 10.1（FL 10_1）</td><td><span class="tag no">不支援</span></td><td class="src">實測</td>
+          <td><code>0x80004002</code>（E_NOINTERFACE）。</td></tr>
+      <tr><td class="api">Direct2D</td><td><span class="tag maybe">可用但很慢</span></td><td class="src">實測</td>
+          <td>在 V3D 上能畫，但 2000 個抗鋸齒圓＋文字只有 <b>2.1 fps</b>；同場景 CPU（WARP）<b>33.4 fps</b>，V3D 慢約 16 倍。待查。</td></tr>
+      <tr><td class="api">DirectWrite</td><td><span class="tag maybe">可用但很慢</span></td><td class="src">實測</td>
+          <td>Direct2D 測試中的文字經 V3D 繪製成功，速度同上。</td></tr>
+      <tr><td class="api">WebGL 1／2（Edge）</td><td><span class="tag no">不走 GPU</span></td><td class="src">實測</td>
+          <td>ANGLE 在 FL 10_0 只給 OpenGL ES 2.0，Chromium 要 ES 3.0（<code>eglCreateContext ES 3.0 failed</code>）→ 退回 WARP，WebGL／合成／Canvas 全是 Software only。Aquarium 8.9 fps、CPU 100%。強開 ES3-on-FL10_0 時 GPU 行程崩潰。要真正支援 FL 10_1 才能開。</td></tr>
+      <tr><td class="api">Compute shader（CS 4.x）</td><td><span class="tag no">不支援</span></td><td class="src">實測</td>
+          <td>驅動回報不支援。</td></tr>
+      <tr><td class="api">Direct3D 9</td><td><span class="tag no">不支援</span></td><td class="src">實測</td>
+          <td><code>CreateDeviceEx(HAL)</code> 回 <code>0x8876086A</code>（D3DERR_NOTAVAILABLE）。</td></tr>
+      <tr><td class="api">Direct3D 12</td><td><span class="tag no">不支援</span></td><td class="src">實測</td>
+          <td><code>D3D12CreateDevice</code> 回 <code>0x887A0004</code>。</td></tr>
+      <tr><td class="api">OpenGL</td><td><span class="tag no">無硬體驅動</span></td><td class="src">實測</td>
+          <td>只有微軟軟體實作 GDI Generic，OpenGL 1.1。</td></tr>
+      <tr><td class="api">Vulkan</td><td><span class="tag no">不支援</span></td><td class="src">實測</td>
+          <td><code>vkCreateInstance</code> 回 -9，沒有驅動。</td></tr>
+      <tr><td class="api">GDI（一般視窗）</td><td><span class="tag cpu">CPU 畫・GPU 合成</span></td><td class="src">實測</td>
+          <td>移動視窗 20 秒：dwm CPU <b>24–29%（V3D）vs 36–37%（Basic Display）</b>。</td></tr>
+      <tr><td class="api">硬體影片解碼</td><td><span class="tag no">不支援</span></td><td class="src">原始碼／實測</td>
+          <td>未實作影片介面；Edge 顯示影片解碼／編碼為 Software only。</td></tr>
+      <tr><td class="api">UWP／XAML App（接龍）</td><td><span class="tag no">在 V3D 上崩潰</span></td><td class="src">實測</td>
+          <td>Microsoft Solitaire Collection 在 V3D 下啟動即崩潰（Windows.UI.Xaml，0xC000027B）；Basic Display 下正常。原因待查。</td></tr>
     </tbody>
   </table>
+
+  <h2>怎麼一眼看出是 GPU 在畫</h2>
+  <ul>
+    <li>設定 → 系統 → 顯示器 → 進階顯示：顯示卡是「Pi 5 V3D (TypixDeck RP1 DPI)」。</li>
+    <li>裝置管理員 → 顯示卡、或 <code>dxdiag</code> → 顯示：同一個名稱，WDDM 1.2、功能層級 10_0。</li>
+    <li>工作管理員的 GPU 圖<b>看不到 V3D</b>（驅動沒有提供使用率計數器），顯示 0% 不代表沒用到 GPU。</li>
+  </ul>
 
   <h2>已知限制</h2>
   <ul>
@@ -108,6 +114,7 @@
     <li>垂直同步用輪詢，不是硬體中斷。</li>
     <li>背光開關與亮度調整未做；內建屏與 HDMI 不能同時輸出。</li>
     <li>著色器：迴圈次數 ≥64 的模糊效果仍超出材質讀取上限，該次繪圖會被跳過。</li>
+    <li>Direct2D／DirectWrite 在 V3D 上比 CPU 慢約 16 倍；XAML（UWP）App 在 V3D 下崩潰。</li>
   </ul>
 
   <h2>想要更廣的支援要做什麼</h2>
@@ -118,6 +125,7 @@
       <tr><td class="api">D3D9 遊戲</td><td>實作 D3D9 使用者模式介面。</td></tr>
       <tr><td class="api">D3D12</td><td>改為 WDDM 2.x 驅動模型，工作量最大。</td></tr>
       <tr><td class="api">OpenGL</td><td>有 D3D12 後才能用微軟的 GLOn12，或自寫 OpenGL 驅動。</td></tr>
+      <tr><td class="api">瀏覽器 WebGL／GPU 加速</td><td>真正支援 FL 10_1，ANGLE 才會給 OpenGL ES 3.0。</td></tr>
     </tbody>
   </table>
 </main>

@@ -15,21 +15,28 @@
 
 | API | 狀態 | 依據 | 說明 |
 |---|---|---|---|
-| Direct3D 11（功能層級 10_0） | ✅ 可用 | 實測 | D3D11 runtime 以 down-level 方式走 D3D10 DDI。桌面合成器（DWM）就是用它，已確認畫面由 V3D 合成並送到 DPI 屏。 |
-| Direct3D 11（功能層級 10_1、11_0 以上） | ❌ 不支援 | 原始碼 | 驅動只回報 10_0。多數新遊戲要求 11_0，無法執行。 |
-| Direct3D 10.0 | ✅ 可用 | 原始碼 | UMD 直接實作的介面。 |
-| Direct3D 10.1 | ❓ 待測 | 原始碼 | 沒有 10.1 介面，預期建立 device 失敗或降到 10.0。 |
-| Direct2D | 🟡 應可用、走 GPU | 推論 | 建在 D3D11 之上，FL 10_0 足夠。待實測 fps 與 GPU 使用率。 |
-| DirectWrite（文字） | 🟡 應可用、走 GPU | 推論 | 經 Direct2D 繪製。 |
-| WebGL 1（Edge） | ❓ 待測 | — | Edge 經 ANGLE 用 D3D11；是否開啟看 `edge://gpu`。 |
-| WebGL 2（Edge） | ❓ 待測 | 推論 | ANGLE 對 WebGL 2 的 D3D11 要求可能高於 FL 10_0，可能被關閉。 |
-| Compute shader（CS 4.0） | ❓ 待測 | — | FL 10_0 的計算著色器是選用能力。 |
-| Direct3D 9 | ❌ 不支援 | 原始碼 | UMD 沒有 D3D9 入口。D3D9 程式（很多 2000 年代遊戲、部分舊工具）無法建立硬體 device。 |
-| Direct3D 12 | ❌ 不支援 | 架構 | 需要 WDDM 2.0 以上的驅動模型。 |
-| OpenGL | ❌ 沒有硬體驅動 | 架構 | 沒有 OpenGL ICD；微軟的 OpenGL 相容套件建在 D3D12 上，也用不了。 |
-| Vulkan | ❌ 不支援 | 架構 | 沒有 Vulkan 驅動。 |
-| GDI（一般視窗介面） | CPU 繪製、GPU 合成 | 架構 | WDDM 下 GDI 本來就由 CPU 畫，再由 DWM 用 GPU 合成；各家顯示卡相同。 |
-| 硬體影片解碼（DXVA） | ❌ 不支援 | 原始碼 | 驅動未實作影片 DDI，影片由 CPU 解碼。 |
+| Direct3D 11（功能層級 10_0） | ✅ 可用 | 實測 | D3D11 runtime 以 down-level 走 D3D10 DDI；建 device 回報 `Pi 5 V3D (TypixDeck RP1 DPI)`、FL 0xa000。DWM 用它合成。測試場景（2000 個貼圖四邊形，離屏）**37.6 fps vs WARP 18.2 fps（約 2.1 倍）**，整機 CPU 33–38% vs 92–93%。 |
+| Direct3D 11（功能層級 10_1、11_0 以上） | ❌ 不支援 | 實測 | 只要求 FL 11_0 建 device：`0x887A0004`（DXGI_ERROR_UNSUPPORTED）。多數新遊戲要求 11_0，無法執行。 |
+| Direct3D 10.0（含 D3D10.1 API 以 FL 10_0 建立） | ✅ 可用 | 實測 | `D3D10CreateDevice1(…, FL10_0)` 成功，adapter＝V3D。 |
+| Direct3D 10.1（FL 10_1） | ❌ 不支援 | 實測 | `D3D10CreateDevice1(…, FL10_1)`：`0x80004002`（E_NOINTERFACE）。 |
+| Direct2D | 🟡 可用但很慢 | 實測 | 經 D3D11 在 V3D 上可以畫（2000 個抗鋸齒圓＋100 段文字，離屏），但只有 **2.1 fps**，同場景用 WARP（CPU）**33.4 fps**，V3D 慢約 16 倍；V3D 時整機 CPU 28.7%（WARP 58.9%）。問題在驅動，待查。 |
+| DirectWrite（文字） | 🟡 可用但很慢 | 實測 | 上面 Direct2D 測試的文字就是 DirectWrite，經 V3D 繪製成功，速度同上。 |
+| WebGL 1／2（Edge） | ❌ 不走 GPU（改用 CPU） | 實測 | `edge://gpu`：Edge 試 V3D 時 `eglCreateContext ES 3.0 failed … Requested version is not supported`，因為 ANGLE 在 FL 10_0 只給 OpenGL ES 2.0，而 Chromium 要求 ES 3.0。於是退回 WARP（`ANGLE_D3D11_WARP`、SwANGLE），WebGL、合成、Canvas 全是「Software only」。WebGL Aquarium（預設魚數）**8.9 fps、整機 CPU 100%**。加 `--ignore-gpu-blocklist --enable-angle-features=allowES3OnFL100` 強開：GPU 行程在 V3D 上反覆崩潰，所有加速被關閉。要讓它開，必須真的做到 FL 10_1（不准假報）。 |
+| Compute shader（CS 4.x） | ❌ 不支援 | 實測 | `D3D11_FEATURE_D3D10_X_HARDWARE_OPTIONS` 回報 0。 |
+| Direct3D 9 | ❌ 不支援 | 實測 | `Direct3DCreate9Ex` 成功、adapter 名稱是 V3D，但 `CreateDeviceEx(HAL)` 不論硬體或軟體頂點處理都回 `0x8876086A`（D3DERR_NOTAVAILABLE）。D3D9 程式會報「無法初始化 Direct3D」之類錯誤。 |
+| Direct3D 12 | ❌ 不支援 | 實測 | `D3D12CreateDevice`：`0x887A0004`。Edge 的 Dawn 資訊也只看到 WARP 的 D3D12。 |
+| OpenGL | ❌ 沒有硬體驅動 | 實測 | WGL 拿到的是 `GDI Generic`、OpenGL 1.1（微軟軟體實作）。 |
+| Vulkan | ❌ 不支援 | 實測 | `vkCreateInstance` 回 -9（VK_ERROR_INCOMPATIBLE_DRIVER，沒有 ICD）。 |
+| GDI（一般視窗介面） | CPU 繪製、GPU 合成 | 實測＋架構 | 視窗內容由 CPU 畫，DWM 用 V3D 合成。移動視窗 20 秒：dwm CPU **24–29%（V3D）vs 36–37%（Basic Display）**。 |
+| 硬體影片解碼（DXVA） | ❌ 不支援 | 原始碼／實測 | 驅動未實作影片 DDI；`edge://gpu` 顯示影片解碼與編碼都是 Software only。 |
+| UWP／XAML 應用（Microsoft Solitaire Collection） | ❌ 在 V3D 上會崩潰 | 實測 | 在 V3D 下啟動兩次都在 `Windows.UI.Xaml.dll` 崩潰（0xC000027B，stowed exception E_FAIL）；disarm 回 Basic Display 後同一個 App 正常執行（標題畫面 CPU 275%／單核、整機 73%）。原因待查。 |
+
+### 怎麼判斷是 GPU 在畫（給使用者）
+
+- 設定 → 系統 → 顯示器 → 進階顯示：顯示卡寫「Pi 5 V3D (TypixDeck RP1 DPI)」（Basic Display 時是「Microsoft Basic Display Driver」）。
+- 裝置管理員 → 顯示卡：同上的名稱、沒有驚嘆號。
+- `dxdiag` → 顯示：卡名 Pi 5 V3D、驅動模型 WDDM 1.2、功能層級 10_0。
+- 注意：工作管理員的 GPU 使用率圖**看不到 V3D**（驅動沒有提供 GPU Engine 計數器，只看得到 Microsoft Basic Render Driver），所以那裡顯示 0% 不代表沒在用 GPU；遠端用驅動的 job 計數（`ddi_status.ps1` 的 JobsSubmitted）確認有在跑。
 
 ## 已知限制
 
@@ -38,6 +45,8 @@
 - 背光開關與亮度調整未做。
 - 內建屏與 HDMI 不能同時輸出。
 - 著色器編譯器：迴圈次數 ≥64 的模糊效果仍超出材質讀取上限，該次繪圖會被跳過（不再讓 device 被移除）。
+- Direct2D／DirectWrite 在 V3D 上比 CPU 慢約 16 倍；XAML（UWP）App 在 V3D 下崩潰。
+- 工作管理員看不到 V3D 的 GPU 使用率（沒有 GPU Engine 計數器）。
 
 ## 想要更廣的支援要做什麼
 
@@ -47,3 +56,4 @@
 | D3D9 遊戲 | 實作 D3D9 UMD 介面 |
 | D3D12 | 改為 WDDM 2.x 驅動模型，工作量最大 |
 | OpenGL | 需要 D3D12 後才能用微軟的 GLOn12，或自寫 ICD |
+| Edge／Chrome 的 WebGL 與 GPU 加速 | 真正支援 FL 10_1（ANGLE 才會給 OpenGL ES 3.0） |
