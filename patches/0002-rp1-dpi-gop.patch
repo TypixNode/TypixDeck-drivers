@@ -154,10 +154,10 @@ index 2da7db4..b024566 100644
    gEfiCpuArchProtocolGuid AND gRaspberryPiFirmwareProtocolGuid
 diff --git a/Platform/RaspberryPi/Drivers/DisplayDxe/Rp1Dpi.c b/Platform/RaspberryPi/Drivers/DisplayDxe/Rp1Dpi.c
 new file mode 100644
-index 0000000..2f04747
+index 0000000..f4cafbc
 --- /dev/null
 +++ b/Platform/RaspberryPi/Drivers/DisplayDxe/Rp1Dpi.c
-@@ -0,0 +1,627 @@
+@@ -0,0 +1,756 @@
 +/** @file
 + *
 + *  RP1 DPI (parallel RGB) scan-out used as a firmware GOP framebuffer.
@@ -172,6 +172,13 @@ index 0000000..2f04747
 + *  (MEDIA_BUS_FMT 0x1015) on GPIO0-9/12-17/20-25, -HSYNC -VSYNC +DE, data
 + *  driven on the falling PCLK edge, 53 MHz pixel clock. Values mirror
 + *  display/device_tree/HD317001C40_1024x768/vc4-kms-dpi-3inch2-1024x768.dts.
++ *
++ *  Backlight: RP1 GPIO18 -> R158 (0R) -> PI_LCD_BL -> U70 TPG4899 2:1 switch
++ *  (MUX_SEL low = Pi side) -> LCD_BL -> U55 SY7201 EN/PWM, with R102 100k
++ *  pull-up to 3V3 (TypixDeck 0720 netlist). Active high. Linux drives the pin
++ *  as RP1 PWM0 channel 2 (GPIO18 alt3), 50000 ns, normal polarity, 100 % by
++ *  default (pwm-backlight-3inch2-rp1.dts). Here it is switched on only after
++ *  the DPI DMA is running, and only in the DPI path.
 + *
 + *  SPDX-License-Identifier: BSD-2-Clause-Patent
 + *
@@ -315,7 +322,40 @@ index 0000000..2f04747
 +  4, 5, 6, 7, 8, 9,           // B2..B7
 +  12, 13, 14, 15, 16, 17,     // G2..G7
 +  20, 21, 22, 23, 24, 25      // R2..R7
-+};                            // GPIO10/11 (touch I2C), 18 (backlight), 26/27 untouched
++};                            // GPIO10/11 (touch I2C), 19, 26/27 untouched; 18 = backlight below
++
++//
++// Backlight on RP1 GPIO18 (see file header). RP1_DPI_BACKLIGHT_PERCENT
++// (dsc DEFINE, build_host.sh BL_PERCENT):
++//   0      leave GPIO18 untouched (panel may stay dark),
++//   1..99  RP1 PWM0 channel 2 on GPIO18 (alt3), 20 kHz, that duty,
++//   100    GPIO18 as a plain output driven high (default, no PWM involved).
++// PWM failure falls back to the plain high output.
++//
++#ifndef RP1_DPI_BACKLIGHT_PERCENT
++#define RP1_DPI_BACKLIGHT_PERCENT  100
++#endif
++#if (RP1_DPI_BACKLIGHT_PERCENT < 0) || (RP1_DPI_BACKLIGHT_PERCENT > 100)
++#error "RP1_DPI_BACKLIGHT_PERCENT must be 0..100"
++#endif
++
++#define BL_GPIO                18
++#define BL_GPIO_FUNC_PWM0      3      // GPIO18: a0 spi1, a1 dpi, a2 i2s0, a3 pwm0, a4 i2s1, a5 gpio
++#define BL_PWM_CONTROLLER      0
++#define BL_PWM_CHANNEL         2
++#define BL_PWM_PERIOD_NS       50000U // 20 kHz, as the Linux overlay
++
++#define RP1_DPI_BL_UNTOUCHED     0
++#define RP1_DPI_BL_GPIO_HIGH     1
++#define RP1_DPI_BL_PWM           2
++#define RP1_DPI_BL_GPIO_FALLBACK 3    // PWM requested but failed, GPIO high instead
++#define RP1_DPI_BL_FAILED        4
++
++// Register offsets only used for the diagnostics snapshot (layout per Rp1Io.c).
++#define DIAG_PWM0_CH_CTRL(c)   (0x14 + (c) * 16)
++#define DIAG_PWM0_CH_RANGE(c)  (0x18 + (c) * 16)
++#define DIAG_PWM0_CH_DUTY(c)   (0x20 + (c) * 16)
++#define DIAG_CLK_PWM0_CTRL     0x74    // RP1_CLOCKS_MAIN_BASE relative
 +
 +STATIC BOOLEAN               mDpiRunning;
 +STATIC EFI_PHYSICAL_ADDRESS  mDpiFb;
@@ -324,11 +364,12 @@ index 0000000..2f04747
 +// Bring-up diagnostics, published as the volatile BS+RT variable
 +// L"Rp1DpiStatus" (gRpiPlatformFormSetGuid) so it can be read from the UEFI
 +// shell (dmpstore) or from Windows (GetFirmwareEnvironmentVariableEx) even
-+// when the panel stays dark. Layout is fixed (version 1, little endian).
++// when the panel stays dark. Layout is fixed (little endian); version 2
++// appended the backlight block at offset 96 (version 1 was 96 bytes).
 +//
 +#pragma pack(1)
 +typedef struct {
-+  UINT32  Version;        // 1
++  UINT32  Version;        // 2
 +  UINT32  Stage;          // last step reached, see RP1_DPI_STAGE_*
 +  UINT64  Status;         // EFI_STATUS of Rp1DpiStart
 +  UINT64  PeripheralBase; // RP1 BAR1 CPU address
@@ -349,6 +390,20 @@ index 0000000..2f04747
 +  UINT32  DpiPanics;
 +  UINT32  Gpio0Ctrl;      // IO_BANK0 GPIO0 CTRL (funcsel in [4:0])
 +  UINT32  Gpio25Ctrl;
++  // --- version 2: backlight (offset 96) ---
++  UINT32  BlMode;         // RP1_DPI_BL_*
++  UINT32  BlPercent;      // build-time RP1_DPI_BACKLIGHT_PERCENT
++  UINT64  BlStatus;       // EFI_STATUS of the last backlight call
++  UINT32  Gpio18Ctrl;     // funcsel [4:0]: 5 = GPIO (RIO), 3 = PWM0
++  UINT32  Gpio18Pad;      // PADS_BANK0 GPIO18
++  UINT32  RioOut;         // SYS_RIO0 OUT (bit18 = latch)
++  UINT32  RioOe;          // SYS_RIO0 OE  (bit18 = output enable)
++  UINT32  RioIn;          // SYS_RIO0 SYNC_IN (bit18 = pad level)
++  UINT32  Pwm0Global;     // PWM0 GLOBAL_CTRL (bit2 = channel 2 enable)
++  UINT32  Pwm0Ch2Ctrl;
++  UINT32  Pwm0Ch2Range;
++  UINT32  Pwm0Ch2Duty;
++  UINT32  ClkPwm0Ctrl;    // CLK_PWM0 CTRL (bit11 enable)
 +} RP1_DPI_DIAG;
 +#pragma pack()
 +
@@ -370,7 +425,8 @@ index 0000000..2f04747
 +  IN EFI_STATUS  Status
 +  )
 +{
-+  mDiag.Version = 1;
++  mDiag.Version = 2;
++  mDiag.BlPercent = RP1_DPI_BACKLIGHT_PERCENT;
 +  mDiag.Stage = Stage;
 +  mDiag.Status = (UINT64)Status;
 +  mDiag.PeripheralBase = Base;
@@ -393,6 +449,16 @@ index 0000000..2f04747
 +    mDiag.DpiPanics  = MmioRead32 (Base + RP1_VIDEO_OUT_DPI_BASE + 0x38);
 +    mDiag.Gpio0Ctrl  = MmioRead32 (Base + RP1_IO_BANK0_BASE + 0x04);
 +    mDiag.Gpio25Ctrl = MmioRead32 (Base + RP1_IO_BANK0_BASE + 25 * 8 + 0x04);
++    mDiag.Gpio18Ctrl = MmioRead32 (Base + RP1_IO_BANK0_BASE + BL_GPIO * 8 + 0x04);
++    mDiag.Gpio18Pad  = MmioRead32 (Base + RP1_PADS_BANK0_BASE + BL_GPIO * 4 + 0x04);
++    mDiag.RioOut     = MmioRead32 (Base + RP1_SYS_RIO0_BASE + 0x00);
++    mDiag.RioOe      = MmioRead32 (Base + RP1_SYS_RIO0_BASE + 0x04);
++    mDiag.RioIn      = MmioRead32 (Base + RP1_SYS_RIO0_BASE + 0x08);
++    mDiag.Pwm0Global = MmioRead32 (Base + RP1_PWM0_BASE);
++    mDiag.Pwm0Ch2Ctrl  = MmioRead32 (Base + RP1_PWM0_BASE + DIAG_PWM0_CH_CTRL (BL_PWM_CHANNEL));
++    mDiag.Pwm0Ch2Range = MmioRead32 (Base + RP1_PWM0_BASE + DIAG_PWM0_CH_RANGE (BL_PWM_CHANNEL));
++    mDiag.Pwm0Ch2Duty  = MmioRead32 (Base + RP1_PWM0_BASE + DIAG_PWM0_CH_DUTY (BL_PWM_CHANNEL));
++    mDiag.ClkPwm0Ctrl  = MmioRead32 (Base + RP1_CLOCKS_MAIN_BASE + DIAG_CLK_PWM0_CTRL);
 +  }
 +  gRT->SetVariable (L"Rp1DpiStatus", &gRpiPlatformFormSetGuid,
 +    EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS,
@@ -618,6 +684,66 @@ index 0000000..2f04747
 +  return EFI_SUCCESS;
 +}
 +
++/**
++  Switch the panel backlight on (GPIO18, active high). Called once the DPI
++  DMA is armed, never in HDMI mode. Failures are recorded, not fatal: the
++  picture is still being scanned out, only possibly unlit.
++**/
++STATIC
++VOID
++Rp1DpiBacklightOn (
++  IN RP1_IO_PROTOCOL  *Rp1Io
++  )
++{
++  RP1_GPIO_CONFIG  PinConfig;
++  EFI_STATUS       Status;
++
++  ZeroMem (&PinConfig, sizeof (PinConfig));
++  PinConfig.Pull = RP1_GPIO_PULL_NONE;     // R102 100k pull-up on the board
++
++  if (RP1_DPI_BACKLIGHT_PERCENT == 0) {
++    mDiag.BlMode = RP1_DPI_BL_UNTOUCHED;
++    mDiag.BlStatus = EFI_SUCCESS;
++    return;
++  }
++
++  if (RP1_DPI_BACKLIGHT_PERCENT < 100) {
++    // Channel first, then route the pin to it, so the pad never sees a
++    // half-configured PWM. The clock is XOSC / 1 (Rp1Io), 20 ns resolution.
++    Status = Rp1Io->ConfigurePwm (Rp1Io, BL_PWM_CONTROLLER, BL_PWM_CHANNEL,
++                       BL_PWM_PERIOD_NS,
++                       (UINT64)BL_PWM_PERIOD_NS * RP1_DPI_BACKLIGHT_PERCENT / 100,
++                       FALSE, TRUE);
++    if (!EFI_ERROR (Status)) {
++      PinConfig.Function = BL_GPIO_FUNC_PWM0;
++      Status = Rp1Io->ConfigureGpio (Rp1Io, BL_GPIO, &PinConfig);
++    }
++    mDiag.BlStatus = (UINT64)Status;
++    if (!EFI_ERROR (Status)) {
++      mDiag.BlMode = RP1_DPI_BL_PWM;
++      DEBUG ((DEBUG_INFO, "RP1 DPI: backlight PWM0.%u %u%%\n", BL_PWM_CHANNEL,
++        RP1_DPI_BACKLIGHT_PERCENT));
++      return;
++    }
++    DEBUG ((DEBUG_WARN, "RP1 DPI: backlight PWM failed (%r), using GPIO high\n", Status));
++    Rp1Io->ConfigurePwm (Rp1Io, BL_PWM_CONTROLLER, BL_PWM_CHANNEL, 0, 0, FALSE, FALSE);
++  }
++
++  // Plain GPIO (RIO) output, latch high before the output is enabled.
++  PinConfig.Function = RP1_GPIO_FUNCTION;
++  PinConfig.Output = TRUE;
++  PinConfig.Value = TRUE;
++  Status = Rp1Io->ConfigureGpio (Rp1Io, BL_GPIO, &PinConfig);
++  mDiag.BlStatus = (UINT64)Status;
++  if (EFI_ERROR (Status)) {
++    mDiag.BlMode = RP1_DPI_BL_FAILED;
++  } else {
++    mDiag.BlMode = (RP1_DPI_BACKLIGHT_PERCENT < 100) ? RP1_DPI_BL_GPIO_FALLBACK : RP1_DPI_BL_GPIO_HIGH;
++  }
++  DEBUG ((EFI_ERROR (Status) ? DEBUG_ERROR : DEBUG_INFO,
++    "RP1 DPI: backlight GPIO%u high: %r\n", BL_GPIO, Status));
++}
++
 +EFI_STATUS
 +Rp1DpiStart (
 +  OUT EFI_PHYSICAL_ADDRESS  *FbBase,
@@ -770,6 +896,9 @@ index 0000000..2f04747
 +
 +  mDpiFb = Fb;
 +  mDpiRunning = TRUE;
++
++  // Only now light the panel: the framebuffer (black) is being scanned out.
++  Rp1DpiBacklightOn (Rp1Io);
 +  Rp1DpiPublishDiag (Base, RP1_DPI_STAGE_RUNNING, EFI_SUCCESS);
 +
 +Done:
@@ -993,24 +1122,26 @@ index 5b9bad5..a8b92cc 100644
 +
  #endif // __RPI_PLATFORM_VARSTORE_DATA_H__
 diff --git a/Platform/RaspberryPi/RPi5/RPi5.dsc b/Platform/RaspberryPi/RPi5/RPi5.dsc
-index b8fe472..8f133f0 100644
+index b8fe472..0e499f9 100644
 --- a/Platform/RaspberryPi/RPi5/RPi5.dsc
 +++ b/Platform/RaspberryPi/RPi5/RPi5.dsc
-@@ -34,6 +34,8 @@
+@@ -34,6 +34,10 @@
    DEFINE INCLUDE_TFTP_COMMAND    = FALSE
    DEFINE DEBUG_PRINT_ERROR_LEVEL = 0x8000004F
    DEFINE FILE_NVRAM              = FALSE
 +  # TYPIXDECK-DPI: default of the Rp1DpiMode setup variable (0 HDMI, 1 Auto, 2 RP1 DPI).
 +  DEFINE RP1_DPI_DEFAULT_MODE    = 0
++  # TYPIXDECK-DPI: backlight on RP1 GPIO18 in the DPI path (0 untouched, 1-99 PWM %, 100 GPIO high).
++  DEFINE RP1_DPI_BACKLIGHT_PERCENT = 100
  
  !ifndef TFA_BUILD_ARTIFACTS
    #
-@@ -261,11 +263,11 @@
+@@ -261,11 +265,11 @@
  ###################################################################################################
  
  [BuildOptions]
 -  GCC:*_*_*_CC_FLAGS          = -DRPI_MODEL=5
-+  GCC:*_*_*_CC_FLAGS          = -DRPI_MODEL=5 -DRP1_DPI_DEFAULT_MODE=$(RP1_DPI_DEFAULT_MODE)
++  GCC:*_*_*_CC_FLAGS          = -DRPI_MODEL=5 -DRP1_DPI_DEFAULT_MODE=$(RP1_DPI_DEFAULT_MODE) -DRP1_DPI_BACKLIGHT_PERCENT=$(RP1_DPI_BACKLIGHT_PERCENT)
    GCC:*_*_*_PP_FLAGS          = -DRPI_MODEL=5
    GCC:*_*_*_ASLPP_FLAGS       = -DRPI_MODEL=5
    GCC:*_*_*_ASLCC_FLAGS       = -DRPI_MODEL=5

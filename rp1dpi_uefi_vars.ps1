@@ -1,5 +1,6 @@
 # Read the RP1 DPI firmware diagnostics (Rp1DpiStatus) and the display mode (Rp1DpiMode)
 # from Windows, optionally change the mode.  Run in an elevated PowerShell on the CM5.
+# Rp1DpiStatus layout: version 1 = 96 bytes; version 2 = 152 bytes (backlight block at offset 96).
 #
 #   .\rp1dpi_uefi_vars.ps1                 # show mode + last DPI bring-up status
 #   .\rp1dpi_uefi_vars.ps1 -SetMode 1      # 0 HDMI, 1 Auto, 2 RP1 DPI  (UNVERIFIED: the
@@ -66,3 +67,9 @@ $stages = @{1='locate RP1';2='VIDEO_OUT_CFG id';3='fb alloc';4='PLL/CLK_DPI';5='
 '  VOCFG SEL     0x{0:X}' -f (U32 68)
 '  DPI           CTRL 0x{0:X8} STATUS 0x{1:X8} IRQ_FLAGS 0x{2:X8} (bit1 underflow) PANICS 0x{3:X8}' -f (U32 72), (U32 76), (U32 80), (U32 84)
 '  GPIO0 CTRL    0x{0:X8}  GPIO25 CTRL 0x{1:X8} (funcsel [4:0] should be 1)' -f (U32 88), (U32 92)
+if ((U32 0) -lt 2 -or $b.Length -lt 152) { '  (version 1 layout: no backlight fields)'; return }
+$blModes = @{0='untouched';1='GPIO18 output high';2='PWM0 ch2';3='GPIO18 high (PWM failed)';4='FAILED'}
+$g18 = U32 112; $out = U32 120; $oe = U32 124; $in = U32 128
+'  Backlight     mode {0} = {1}, build percent {2}, EFI status 0x{3:X}' -f (U32 96), $blModes[[int](U32 96)], (U32 100), (U64 104)
+'  GPIO18        CTRL 0x{0:X8} (funcsel {1}: 5 GPIO, 3 PWM0)  PAD 0x{2:X8}  RIO out={3} oe={4} in={5}' -f $g18, ($g18 -band 31), (U32 116), (($out -shr 18) -band 1), (($oe -shr 18) -band 1), (($in -shr 18) -band 1)
+'  PWM0          GLOBAL 0x{0:X8} (bit2 = ch2 on)  CH2 CTRL 0x{1:X8} RANGE {2} DUTY {3}  CLK_PWM0 CTRL 0x{4:X8}' -f (U32 132), (U32 136), (U32 140), (U32 144), (U32 148)

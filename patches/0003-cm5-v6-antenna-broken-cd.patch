@@ -1,0 +1,32 @@
+OPTIONAL "v6" delta on top of 0001: CM5 antenna switch (AON5 high / AON6 low) + TF slot non-removable.
+Not what the CM5 runs as of 2026-11-30 (it runs v5); no test record found. Applied only with apply_patches.sh --antenna.
+Generated from apply_v6() in scripts/cm5_windows/uefi_build_cm5_wifi.sh.
+
+diff --git a/Platform/RaspberryPi/RPi5/Drivers/RpiPlatformDxe/Peripherals.c b/Platform/RaspberryPi/RPi5/Drivers/RpiPlatformDxe/Peripherals.c
+index 526f42e..9f4d25d 100644
+--- a/Platform/RaspberryPi/RPi5/Drivers/RpiPlatformDxe/Peripherals.c
++++ b/Platform/RaspberryPi/RPi5/Drivers/RpiPlatformDxe/Peripherals.c
+@@ -90,9 +90,20 @@ InitGpioPinctrls (
+   GpioInitialize (IsD0);
+   DEBUG ((DEBUG_INFO, "GPIO: using BCM2712 %a register layout\n", IsD0 ? "D0" : "C1"));
+ 
+-  // SD card detect
+-  GpioSetFunction (BCM2712_GIO_AON, 5, GIO_AON_PIN5_ALT_SD_CARD_G);
+-  GpioSetPull (BCM2712_GIO_AON, 5, BCM2712_GPIO_PIN_PULL_UP);
++  // CM5PATCH v6: board type from the revision code (bits 4..11): 0x18 CM5, 0x1A CM5 Lite.
++  if ((((mBoardRevisionCode >> 4) & 0xFF) == 0x18) || (((mBoardRevisionCode >> 4) & 0xFF) == 0x1A)) {
++    // CM5: AON5/6 drive the antenna switch (Linux ant1-hog high, ant2-hog low = PCB antenna).
++    GpioWrite (BCM2712_GIO_AON, 5, TRUE);
++    GpioSetDirection (BCM2712_GIO_AON, 5, BCM2712_GPIO_PIN_OUTPUT);
++    GpioWrite (BCM2712_GIO_AON, 6, FALSE);
++    GpioSetDirection (BCM2712_GIO_AON, 6, BCM2712_GPIO_PIN_OUTPUT);
++    // No card-detect wire on CM5: treat the TF slot like Linux `broken-cd` (force presence).
++    mSdController.IsSlotRemovable = FALSE;
++  } else {
++    // SD card detect
++    GpioSetFunction (BCM2712_GIO_AON, 5, GIO_AON_PIN5_ALT_SD_CARD_G);
++    GpioSetPull (BCM2712_GIO_AON, 5, BCM2712_GPIO_PIN_PULL_UP);
++  }
+ 
+   // Route SDIO to Wi-Fi
+   GpioSetFunction (BCM2712_GIO, 30, IsD0 ? 1 : GIO_PIN30_ALT_SD2);
