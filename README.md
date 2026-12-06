@@ -13,4 +13,5 @@ Related repositories / 相關倉庫:
 - [TypixNode/TypixDeck-windows-drivers](https://github.com/TypixNode/TypixDeck-windows-drivers): TypixDeck-specific Windows drivers (GT911 touch, STC3117 battery).
 
 History of `windows/pi5-graphics-rp1-dpi/` was imported from the TypixDeck development repository with `git subtree`.
-Source files carry their own SPDX license headers.
+License: [BSD-2-Clause-Patent](LICENSE), the same license as the upstream [damian5466/rpi5-windows-drivers](https://github.com/damian5466/rpi5-windows-drivers) and TianoCore EDK2. Source files carry `SPDX-License-Identifier: BSD-2-Clause-Patent` headers.
+授權：BSD-2-Clause-Patent，與上游一致。
