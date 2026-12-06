@@ -1,16 +1,16 @@
 # CM5 Windows UEFI：RP1 DPI 螢幕當 GOP（2026-11-30）
 
 讓 damian 的 rpi5-uefi 在 TypixDeck 上直接點亮內建 3.2" 1024×768 RGB 屏，並把它當成唯一的
-GOP framebuffer 交給 Windows（Basic Display 直接用）。**只寫好程式並編譯通過，還沒上機（2026-11-30 第二版：
-改回 v5 基準、加背光，仍未上機）。**
+GOP framebuffer 交給 Windows（Basic Display 直接用）。**2026-11-30 第二版（v5 基準＋背光）已上機：內建屏在 Windows 下點亮。**
+Windows 進桌面後的 GPU 加速顯示驅動在 [`../../windows/pi5-graphics-rp1-dpi/`](../../windows/pi5-graphics-rp1-dpi/)。
 
 ## 檔案
 
 | 檔案 | 內容 |
 |---|---|
-| `patches/0001-cm5-wifi-base-v5.patch` | **CM5 現在跑的 Wi-Fi 修改（cm5wifi v5）**：D0 sd2 fsel=1、SDIO2 cfg（強制 card-detect、CQ_CAP=0x30C8、SD_PIN_SEL=SD）。由 `scripts/cm5_windows/uefi_build_cm5_wifi.sh` 第一段重建，和公開 repo `rpi-windows-arm64-drivers/uefi/edk2-platforms-cm5-wifi-base.patch` 程式碼相同 |
+| `patches/0001-cm5-wifi-base-v5.patch` | **CM5 現在跑的 Wi-Fi 修改（cm5wifi v5）**：D0 sd2 fsel=1、SDIO2 cfg（強制 card-detect、CQ_CAP=0x30C8、SD_PIN_SEL=SD）。和 [TypixNode/rpi-windows-arm64-drivers](https://github.com/TypixNode/rpi-windows-arm64-drivers) 的 `uefi/edk2-platforms-cm5-wifi-base.patch` 程式碼相同 |
 | `patches/0002-rp1-dpi-gop.patch` | DPI 修改 + GPIO18 背光（edk2-platforms 313a891 + 0001 為基準） |
-| `patches/0004-bcm2712-usb-hcd-power.patch` | **2026-12-01**：ReadyToBoot（ACPI 模式）打開 BCM2712 DWC2（ACPI `USB0`/`RPI101A`）的韌體電源域，給 Windows DWC2 驅動用。見下方「DWC2 USB 電源域」。公開 repo 同內容：`rpi-windows-arm64-drivers/uefi/edk2-platforms-bcm2712-usb-hcd-power.patch` |
+| `patches/0004-bcm2712-usb-hcd-power.patch` | **2026-12-01**：ReadyToBoot（ACPI 模式）打開 BCM2712 DWC2（ACPI `USB0`/`RPI101A`）的韌體電源域，給 Windows DWC2 驅動用。見下方「DWC2 USB 電源域」。同內容：[TypixNode/rpi-windows-arm64-drivers](https://github.com/TypixNode/rpi-windows-arm64-drivers) `uefi/edk2-platforms-bcm2712-usb-hcd-power.patch` |
 | `patches/0003-cm5-v6-antenna-broken-cd.patch` | **選用**的 v6 增量：AON5/6 天線開關、TF 不可移除。CM5 現在沒跑這段，查不到測試紀錄；`apply_patches.sh --antenna` 才套 |
 | `apply_patches.sh` | host：從乾淨的 `~/pi5win_work/uefi_src/rpi5-uefi` 複製一份並套 0001(+0003)+0002+0004 |
 | `build_host.sh` | host（macOS arm64）上編 TF-A + EDK2，`[BL_PERCENT=..] [USB_HCD=0/1] build_host.sh <樹> <預設模式0/1/2> <輸出.fd>` |
