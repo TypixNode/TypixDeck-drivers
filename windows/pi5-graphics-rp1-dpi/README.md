@@ -1,6 +1,6 @@
 # Pi5Graphics：RP1 DPI 內屏當 WDDM target（patch＋上機工具）
 
-設計與理由：[docs/pi5_windows_v3d_dpi_target_design_2026-12.md](../../../../docs/pi5_windows_v3d_dpi_target_design_2026-12.md)。
+設計與理由：[docs/design_2026-12.md](docs/design_2026-12.md)。
 **2026-12-01 已上機（TypixDeck CM5）：接手 DPI 成功；黑畫面根因（DWM 模糊 shader 的浮點迴圈）已修，0.1.0.1166 下 DWM 在 V3D 上合成並 flip 到 DPI。實體面板尚未目視確認。結果見 [BRINGUP_RESULTS.md](BRINGUP_RESULTS.md)。**
 
 ## 檔案
@@ -21,15 +21,15 @@
 | `build_vm.sh` | host 上跑（環境變數 `GPU_DPI_WORK`、`BUILD_VM`）：把 `$GPU_DPI_WORK/src` 送到 Windows 建置 VM `C:\pi5win\gpudpi\<tag>`，`build.ps1 -Driver pi5-graphics`，取回 `out/<tag>`，清掉 VM 目錄 |
 | `tools/*.ps1` | 裝置端：`install`、`arm`（`-NoSessionGate`）、`watchdog`（連續心跳 dead-man，不重開機）、`restore`、`heartbeat`、`capture`、`dpi_status`、`ddi_status`（含跳過的 draw 數與 shader hash）、`etw`（DXGI/DWM/D3D11/DxgKrnl ETW）、`screenshot`、`disarm`、`bootarm`／`bootwatch`（一次性開機測試） |
 
-基準：damian5466/rpi5-windows-drivers `af8e989`（host `third_party/windows-on-arm/damian-rpi5-windows-drivers`，不在原地修改）。
+基準：damian5466/rpi5-windows-drivers `af8e989`（https://github.com/damian5466/rpi5-windows-drivers ，patch 套在乾淨副本上，不在原地修改）。
 
 ## 重建
 ```sh
 ssh <user>@<build-host>
-REPO=<path-to-TypixDeck>; W=<work-dir>; rm -rf $W/src && mkdir $W/src
-cd $REPO/third_party/windows-on-arm/damian-rpi5-windows-drivers && git archive HEAD | tar x -C $W/src
-cd $W/src && git init -q && git add -A && git commit -qm base && git am $REPO/scripts/cm5_windows/gpu/dpi_target/patches/*.patch
-GPU_DPI_WORK=$W BUILD_VM=<user>@<windows-build-vm> $REPO/scripts/cm5_windows/gpu/dpi_target/build_vm.sh release Release     # 約 30 s；VM 需要約 200 MB 暫存，完成後刪掉
+D=<path-to-this-directory>; W=<work-dir>; rm -rf $W/src
+git clone -q https://github.com/damian5466/rpi5-windows-drivers $W/src && cd $W/src && git checkout -q af8e989
+git am $D/patches/*.patch
+GPU_DPI_WORK=$W BUILD_VM=<user>@<windows-build-vm> $D/build_vm.sh release Release     # 約 30 s；VM 需要約 200 MB 暫存，完成後刪掉
 ```
 目前上機版本 0.1.0.1175（patch 0001–0011，`<work-dir>/out/release16/`）：
 
