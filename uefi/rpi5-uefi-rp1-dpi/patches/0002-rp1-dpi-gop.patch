@@ -1,0 +1,1152 @@
+diff --git a/Platform/RaspberryPi/Drivers/DisplayDxe/DisplayDxe.c b/Platform/RaspberryPi/Drivers/DisplayDxe/DisplayDxe.c
+index b68e2e0..6f72a7a 100644
+--- a/Platform/RaspberryPi/Drivers/DisplayDxe/DisplayDxe.c
++++ b/Platform/RaspberryPi/Drivers/DisplayDxe/DisplayDxe.c
+@@ -12,6 +12,8 @@
+ #include "DisplayDxe.h"
+ #include "DisplayEdid.h"
+ #include "Bcm2712Display.h"
++#include "Rp1Dpi.h"
++#include <RpiPlatformVarStoreData.h>
+ 
+ #define MODE_800_ENABLED      BIT0
+ #define MODE_640_ENABLED      BIT1
+@@ -122,8 +124,8 @@ STATIC UINTN mConsolePitch;
+ 
+ STATIC
+ EFI_STATUS
+-PrepareConsoleDisplay (
+-  VOID
++PrepareHdmiConsoleDisplay (
++  IN BOOLEAN  AllowWait
+   )
+ {
+   EFI_STATUS          Status;
+@@ -149,7 +151,7 @@ PrepareConsoleDisplay (
+ 
+   // A USB-powered monitor can still be starting when the bootloader probes
+   // HDMI. Retry enumeration for a bounded time only when it supplied no mode.
+-  Attempts = (!mWaitedForDisplay && ((mBootWidth == 0) || (mBootHeight == 0))) ? 4 : 1;
++  Attempts = (AllowWait && !mWaitedForDisplay && ((mBootWidth == 0) || (mBootHeight == 0))) ? 4 : 1;
+   mWaitedForDisplay = TRUE;
+   for (Attempt = 0; Attempt < Attempts; Attempt++) {
+     for (Index = 0; Index < 2; Index++) {
+@@ -229,6 +231,71 @@ PrepareConsoleDisplay (
+   return EFI_SUCCESS;
+ }
+ 
++//
++// TYPIXDECK-DPI: optional RP1 DPI panel instead of HDMI. Exactly one of the
++// two backs the single GOP this driver installs, so the OS boot framebuffer
++// (Windows BasicDisplay) is always the panel the user can see.
++//
++STATIC
++EFI_STATUS
++PrepareRp1DpiConsoleDisplay (
++  VOID
++  )
++{
++  EFI_STATUS  Status;
++  UINT32      Width;
++  UINT32      Height;
++
++  Status = Rp1DpiStart (&mConsoleBase, &mConsoleSize, &mConsolePitch, &Width, &Height);
++  DEBUG ((EFI_ERROR (Status) ? DEBUG_ERROR : DEBUG_INFO, "Display: RP1 DPI %ux%u: %r\n",
++    Width, Height, Status));
++  if (EFI_ERROR (Status)) {
++    return Status;
++  }
++  mNativeConsole = TRUE;
++  mBootWidth = Width;
++  mBootHeight = Height;
++  return EFI_SUCCESS;
++}
++
++STATIC
++EFI_STATUS
++PrepareConsoleDisplay (
++  VOID
++  )
++{
++  EFI_STATUS  Status;
++  UINT8       Mode;
++
++  Mode = Rp1DpiGetMode ();
++  if (Mode == RP1_DPI_MODE_HDMI) {
++    return PrepareHdmiConsoleDisplay (TRUE);
++  }
++
++  if (Mode == RP1_DPI_MODE_FORCE) {
++    Status = PrepareRp1DpiConsoleDisplay ();
++    if (!EFI_ERROR (Status)) {
++      return Status;
++    }
++    return PrepareHdmiConsoleDisplay (TRUE);
++  }
++
++  //
++  // AUTO: keep HDMI only for a monitor that answered with an EDID mode;
++  // otherwise (nothing plugged, the TypixDeck case) light the DPI panel.
++  // No multi-second wait for slow monitors in this mode.
++  //
++  mNativeConsole = FALSE;
++  Status = PrepareHdmiConsoleDisplay (FALSE);
++  if (!EFI_ERROR (Status) && mNativeConsole) {
++    return Status;
++  }
++  if (!EFI_ERROR (PrepareRp1DpiConsoleDisplay ())) {
++    return EFI_SUCCESS;
++  }
++  return Status;
++}
++
+ STATIC GOP_MODE_DATA mGopModeTemplate[] = {
+   { 800,  600,  0 }, /* Legacy */
+   { 640,  480,  0 }, /* Legacy */
+diff --git a/Platform/RaspberryPi/Drivers/DisplayDxe/DisplayDxe.inf b/Platform/RaspberryPi/Drivers/DisplayDxe/DisplayDxe.inf
+index 2da7db4..b024566 100644
+--- a/Platform/RaspberryPi/Drivers/DisplayDxe/DisplayDxe.inf
++++ b/Platform/RaspberryPi/Drivers/DisplayDxe/DisplayDxe.inf
+@@ -30,6 +30,8 @@
+   DisplayDxe.c
+   Bcm2712Display.c
+   Bcm2712Display.h
++  Rp1Dpi.c
++  Rp1Dpi.h
+   DisplayEdid.c
+   DisplayEdid.h
+   Screenshot.c
+@@ -40,6 +42,8 @@
+   MdeModulePkg/MdeModulePkg.dec
+   ArmPkg/ArmPkg.dec
+   Platform/RaspberryPi/RaspberryPi.dec
++  Platform/RaspberryPi/RPi5/RPi5.dec
++  Silicon/RaspberryPi/RpiSiliconPkg/RpiSiliconPkg.dec
+ 
+ [LibraryClasses]
+   BaseLib
+@@ -50,6 +54,7 @@
+   TimerLib
+   BmpSupportLib
+   UefiRuntimeServicesTableLib
++  CacheMaintenanceLib
+ 
+ [Protocols]
+   gEfiLoadedImageProtocolGuid
+@@ -59,12 +64,18 @@
+   gEfiSimpleFileSystemProtocolGuid
+   gEfiSimpleTextInputExProtocolGuid
+   gRaspberryPiFirmwareProtocolGuid
++  gEfiPciIoProtocolGuid
++  gEfiPciRootBridgeIoProtocolGuid
++  gRp1BusProtocolGuid
++  gRp1IoProtocolGuid
+ 
+ [Pcd]
+   gRaspberryPiTokenSpaceGuid.PcdDisplayEnableScaledVModes
+   gRaspberryPiTokenSpaceGuid.PcdDisplayEnableSShot
++  gRaspberryPiTokenSpaceGuid.PcdSystemTableMode
+ 
+ [Guids]
++  gRpiPlatformFormSetGuid
+ 
+ [Depex]
+   gEfiCpuArchProtocolGuid AND gRaspberryPiFirmwareProtocolGuid
+diff --git a/Platform/RaspberryPi/Drivers/DisplayDxe/Rp1Dpi.c b/Platform/RaspberryPi/Drivers/DisplayDxe/Rp1Dpi.c
+new file mode 100644
+index 0000000..f4cafbc
+--- /dev/null
++++ b/Platform/RaspberryPi/Drivers/DisplayDxe/Rp1Dpi.c
+@@ -0,0 +1,756 @@
++/** @file
++ *
++ *  RP1 DPI (parallel RGB) scan-out used as a firmware GOP framebuffer.
++ *
++ *  Hardware facts (register offsets, bit positions, clock tree, pin function
++ *  numbers) were taken from the Raspberry Pi Linux sources
++ *  drivers/gpu/drm/rp1/rp1-dpi/rp1_dpi_hw.c, rp1_dpi_cfg.c, rp1_dpi.c,
++ *  drivers/clk/clk-rp1.c and drivers/pinctrl/pinctrl-rp1.c (rpi-6.12.y).
++ *  This file is an independent implementation for UEFI.
++ *
++ *  Panel: TypixDeck HD317001C40 3.2" 1024x768, bus format RGB666_1X24_CPADHI
++ *  (MEDIA_BUS_FMT 0x1015) on GPIO0-9/12-17/20-25, -HSYNC -VSYNC +DE, data
++ *  driven on the falling PCLK edge, 53 MHz pixel clock. Values mirror
++ *  display/device_tree/HD317001C40_1024x768/vc4-kms-dpi-3inch2-1024x768.dts.
++ *
++ *  Backlight: RP1 GPIO18 -> R158 (0R) -> PI_LCD_BL -> U70 TPG4899 2:1 switch
++ *  (MUX_SEL low = Pi side) -> LCD_BL -> U55 SY7201 EN/PWM, with R102 100k
++ *  pull-up to 3V3 (TypixDeck 0720 netlist). Active high. Linux drives the pin
++ *  as RP1 PWM0 channel 2 (GPIO18 alt3), 50000 ns, normal polarity, 100 % by
++ *  default (pwm-backlight-3inch2-rp1.dts). Here it is switched on only after
++ *  the DPI DMA is running, and only in the DPI path.
++ *
++ *  SPDX-License-Identifier: BSD-2-Clause-Patent
++ *
++ **/
++
++#include <Uefi.h>
++#include <IndustryStandard/Pci.h>
++#include <Library/BaseLib.h>
++#include <Library/BaseMemoryLib.h>
++#include <Library/CacheMaintenanceLib.h>
++#include <Library/DebugLib.h>
++#include <Library/IoLib.h>
++#include <Library/MemoryAllocationLib.h>
++#include <Library/PcdLib.h>
++#include <Library/TimerLib.h>
++#include <Library/UefiBootServicesTableLib.h>
++#include <Library/UefiRuntimeServicesTableLib.h>
++#include <Protocol/PciIo.h>
++#include <Protocol/PciRootBridgeIo.h>
++#include <Protocol/Rp1Bus.h>
++#include <Protocol/Rp1Io.h>
++#include <ConfigVars.h>
++#include <RpiPlatformVarStoreData.h>
++#include <Rp1.h>
++
++#include "Rp1Dpi.h"
++
++//
++// Panel timing (TypixDeck HD317001C40, 1024x768).
++//
++#define PANEL_PIXEL_CLOCK_HZ   53000000U
++#define PANEL_HACTIVE          1024U
++#define PANEL_HFP              46U
++#define PANEL_HSYNC            30U
++#define PANEL_HBP              44U
++#define PANEL_VACTIVE          768U
++#define PANEL_VFP              15U
++#define PANEL_VSYNC            5U
++#define PANEL_VBP              15U
++#define PANEL_HSYNC_ACTIVE_LOW TRUE
++#define PANEL_VSYNC_ACTIVE_LOW TRUE
++#define PANEL_DE_ACTIVE_LOW    FALSE
++#define PANEL_PCLK_NEGEDGE     TRUE    // pixelclk-active = 0 -> "-CK"
++
++#define FB_BYTES_PER_PIXEL     4U
++#define FB_PITCH               (PANEL_HACTIVE * FB_BYTES_PER_PIXEL)
++#define FB_SIZE                (FB_PITCH * PANEL_VACTIVE)
++#define FB_MAX_ADDRESS         0xBFFFFFFFULL  // same 3 GiB DMA limit as NonCoherentIoMmuDxe
++
++#define RP1_XOSC_HZ            50000000U
++
++//
++// DPI DMA block (RP1_VIDEO_OUT_DPI_BASE).
++//
++#define DPI_CTRL               0x00
++#define DPI_IRQ_EN             0x04
++#define DPI_IRQ_FLAGS          0x08
++#define DPI_QOS                0x0C
++#define DPI_ADDR_LO            0x10
++#define DPI_STRIDE             0x14
++#define DPI_VISIBLE            0x18
++#define DPI_SYNC_WIDTH         0x1C
++#define DPI_BACK_PORCH         0x20   // includes sync width
++#define DPI_FRONT_PORCH        0x24
++#define DPI_SHIFT              0x28
++#define DPI_IMASK              0x2C
++#define DPI_OMASK              0x30
++#define DPI_RGBSZ              0x34
++#define DPI_PANICS             0x38
++#define DPI_STATUS             0x3C
++#define DPI_ADDR_HI            0x40
++
++#define DPI_CTRL_ARM           BIT0
++#define DPI_CTRL_AUTO_REPEAT   BIT1
++#define DPI_CTRL_HIGH_WATER(x) (((UINT32)(x) & 0x1FF) << 3)
++#define DPI_CTRL_DEN_POL       BIT12
++#define DPI_CTRL_HSYNC_POL     BIT13
++#define DPI_CTRL_VSYNC_POL     BIT14
++#define DPI_CTRL_HBP_EN        BIT17
++#define DPI_CTRL_HFP_EN        BIT18
++#define DPI_CTRL_VBP_EN        BIT19
++#define DPI_CTRL_VFP_EN        BIT20
++#define DPI_CTRL_HSYNC_EN      BIT21
++#define DPI_CTRL_VSYNC_EN      BIT22
++
++#define DPI_STATUS_BUSY_MASK   0xF8F
++
++// Two 12-bit "minus one" fields: rows in [11:0], columns in [27:16].
++#define DPI_RC(Rows, Cols)     ((((UINT32)(Rows) - 1) & 0xFFF) | ((((UINT32)(Cols) - 1) & 0xFFF) << 16))
++
++// Component fields are 10 bits wide (R [9:0], G [19:10], B [29:20]).
++#define DPI_RGB10(R, G, B)     ((UINT32)(R) | ((UINT32)(G) << 10) | ((UINT32)(B) << 20))
++// Shift register: input MSB positions in [14:0], output MSB positions in [29:15].
++#define DPI_SHIFT_IN(R, G, B)  ((UINT32)(R) | ((UINT32)(G) << 5) | ((UINT32)(B) << 10))
++#define DPI_SHIFT_OUT(R, G, B) (((UINT32)(R) << 15) | ((UINT32)(G) << 20) | ((UINT32)(B) << 25))
++#define DPI_RGBSZ_BPP(x)       ((UINT32)(x) << 16)  // bytes per pixel minus one
++
++//
++// VIDEO_OUT_CFG block (RP1_VIDEO_OUT_CFG_BASE).
++//
++#define VOCFG_SEL              0x00
++#define VOCFG_SEL_PCLK_INV     BIT4
++#define VOCFG_VDAC_CFG         0x04
++#define VOCFG_MEM_PD           0x0C
++#define VOCFG_MEM_PD_VEC       BIT1
++#define VOCFG_TEST_OVERRIDE    0x10
++#define VOCFG_TEST_OVR_VDAC    BIT30
++#define VOCFG_INTE             0x18
++#define VOCFG_BLOCK_ID         0x24
++#define VOCFG_BLOCK_ID_VALUE   0x564F4346   // "VOCF"
++
++//
++// PLL_VIDEO (RP1_PLL_VIDEO_BASE) and CLK_DPI (RP1_CLOCKS_VIDEO_BASE).
++//
++#define PLL_CS                 0x00
++#define PLL_CS_LOCK            BIT31
++#define PLL_PWR                0x04
++#define PLL_PWR_DSMPD          BIT2
++#define PLL_PWR_ALL_DOWN       0x3F
++#define PLL_FBDIV_INT          0x08
++#define PLL_FBDIV_FRAC         0x0C
++#define PLL_PRIM               0x10
++#define PLL_PRIM_DIV1_SHIFT    16
++#define PLL_PRIM_DIV1_MASK     (0x7U << 16)
++#define PLL_PRIM_DIV2_SHIFT    12
++#define PLL_PRIM_DIV2_MASK     (0x7U << 12)
++
++#define CLK_VEC_CTRL           0x00
++#define CLK_DPI_CTRL           0x10
++#define CLK_DPI_DIV_INT        0x14
++#define CLK_DPI_SEL            0x1C
++#define CLK_CTRL_ENABLE        BIT11
++#define CLK_CTRL_AUXSRC_SHIFT  5
++#define CLK_CTRL_AUXSRC_MASK   (0x1FU << 5)
++#define CLK_DPI_AUX_PLL_VIDEO  2           // aux parents: pll_sys, pll_video_sec, pll_video, ...
++
++#define RP1_FUNC_DPI           1           // GPIO0-27 alternate function 1
++
++STATIC CONST UINT8 mDpiPins[] = {
++  0, 1, 2, 3,                 // PCLK, DE, VSYNC, HSYNC
++  4, 5, 6, 7, 8, 9,           // B2..B7
++  12, 13, 14, 15, 16, 17,     // G2..G7
++  20, 21, 22, 23, 24, 25      // R2..R7
++};                            // GPIO10/11 (touch I2C), 19, 26/27 untouched; 18 = backlight below
++
++//
++// Backlight on RP1 GPIO18 (see file header). RP1_DPI_BACKLIGHT_PERCENT
++// (dsc DEFINE, build_host.sh BL_PERCENT):
++//   0      leave GPIO18 untouched (panel may stay dark),
++//   1..99  RP1 PWM0 channel 2 on GPIO18 (alt3), 20 kHz, that duty,
++//   100    GPIO18 as a plain output driven high (default, no PWM involved).
++// PWM failure falls back to the plain high output.
++//
++#ifndef RP1_DPI_BACKLIGHT_PERCENT
++#define RP1_DPI_BACKLIGHT_PERCENT  100
++#endif
++#if (RP1_DPI_BACKLIGHT_PERCENT < 0) || (RP1_DPI_BACKLIGHT_PERCENT > 100)
++#error "RP1_DPI_BACKLIGHT_PERCENT must be 0..100"
++#endif
++
++#define BL_GPIO                18
++#define BL_GPIO_FUNC_PWM0      3      // GPIO18: a0 spi1, a1 dpi, a2 i2s0, a3 pwm0, a4 i2s1, a5 gpio
++#define BL_PWM_CONTROLLER      0
++#define BL_PWM_CHANNEL         2
++#define BL_PWM_PERIOD_NS       50000U // 20 kHz, as the Linux overlay
++
++#define RP1_DPI_BL_UNTOUCHED     0
++#define RP1_DPI_BL_GPIO_HIGH     1
++#define RP1_DPI_BL_PWM           2
++#define RP1_DPI_BL_GPIO_FALLBACK 3    // PWM requested but failed, GPIO high instead
++#define RP1_DPI_BL_FAILED        4
++
++// Register offsets only used for the diagnostics snapshot (layout per Rp1Io.c).
++#define DIAG_PWM0_CH_CTRL(c)   (0x14 + (c) * 16)
++#define DIAG_PWM0_CH_RANGE(c)  (0x18 + (c) * 16)
++#define DIAG_PWM0_CH_DUTY(c)   (0x20 + (c) * 16)
++#define DIAG_CLK_PWM0_CTRL     0x74    // RP1_CLOCKS_MAIN_BASE relative
++
++STATIC BOOLEAN               mDpiRunning;
++STATIC EFI_PHYSICAL_ADDRESS  mDpiFb;
++
++//
++// Bring-up diagnostics, published as the volatile BS+RT variable
++// L"Rp1DpiStatus" (gRpiPlatformFormSetGuid) so it can be read from the UEFI
++// shell (dmpstore) or from Windows (GetFirmwareEnvironmentVariableEx) even
++// when the panel stays dark. Layout is fixed (little endian); version 2
++// appended the backlight block at offset 96 (version 1 was 96 bytes).
++//
++#pragma pack(1)
++typedef struct {
++  UINT32  Version;        // 2
++  UINT32  Stage;          // last step reached, see RP1_DPI_STAGE_*
++  UINT64  Status;         // EFI_STATUS of Rp1DpiStart
++  UINT64  PeripheralBase; // RP1 BAR1 CPU address
++  UINT64  Framebuffer;
++  UINT32  VocfgBlockId;   // expect 0x564F4346
++  UINT32  PllCs;          // bit31 = lock
++  UINT32  PllPwr;
++  UINT32  PllFbInt;
++  UINT32  PllFbFrac;
++  UINT32  PllPrim;
++  UINT32  ClkDpiCtrl;
++  UINT32  ClkDpiDiv;
++  UINT32  ClkDpiSel;
++  UINT32  VocfgSel;
++  UINT32  DpiCtrl;
++  UINT32  DpiStatus;
++  UINT32  DpiIrqFlags;    // bit1 = underflow, bit0 = DMA ready (frame)
++  UINT32  DpiPanics;
++  UINT32  Gpio0Ctrl;      // IO_BANK0 GPIO0 CTRL (funcsel in [4:0])
++  UINT32  Gpio25Ctrl;
++  // --- version 2: backlight (offset 96) ---
++  UINT32  BlMode;         // RP1_DPI_BL_*
++  UINT32  BlPercent;      // build-time RP1_DPI_BACKLIGHT_PERCENT
++  UINT64  BlStatus;       // EFI_STATUS of the last backlight call
++  UINT32  Gpio18Ctrl;     // funcsel [4:0]: 5 = GPIO (RIO), 3 = PWM0
++  UINT32  Gpio18Pad;      // PADS_BANK0 GPIO18
++  UINT32  RioOut;         // SYS_RIO0 OUT (bit18 = latch)
++  UINT32  RioOe;          // SYS_RIO0 OE  (bit18 = output enable)
++  UINT32  RioIn;          // SYS_RIO0 SYNC_IN (bit18 = pad level)
++  UINT32  Pwm0Global;     // PWM0 GLOBAL_CTRL (bit2 = channel 2 enable)
++  UINT32  Pwm0Ch2Ctrl;
++  UINT32  Pwm0Ch2Range;
++  UINT32  Pwm0Ch2Duty;
++  UINT32  ClkPwm0Ctrl;    // CLK_PWM0 CTRL (bit11 enable)
++} RP1_DPI_DIAG;
++#pragma pack()
++
++#define RP1_DPI_STAGE_LOCATE   1
++#define RP1_DPI_STAGE_ID       2
++#define RP1_DPI_STAGE_ALLOC    3
++#define RP1_DPI_STAGE_CLOCK    4
++#define RP1_DPI_STAGE_PINS     5
++#define RP1_DPI_STAGE_IDLE     6
++#define RP1_DPI_STAGE_RUNNING  7
++
++STATIC RP1_DPI_DIAG  mDiag;
++
++STATIC
++VOID
++Rp1DpiPublishDiag (
++  IN UINTN       Base,
++  IN UINT32      Stage,
++  IN EFI_STATUS  Status
++  )
++{
++  mDiag.Version = 2;
++  mDiag.BlPercent = RP1_DPI_BACKLIGHT_PERCENT;
++  mDiag.Stage = Stage;
++  mDiag.Status = (UINT64)Status;
++  mDiag.PeripheralBase = Base;
++  if ((Base != 0) && (Stage >= RP1_DPI_STAGE_ID)) {
++    mDiag.VocfgBlockId = MmioRead32 (Base + RP1_VIDEO_OUT_CFG_BASE + 0x24);
++  }
++  if ((Base != 0) && (Stage >= RP1_DPI_STAGE_CLOCK)) {
++    mDiag.PllCs      = MmioRead32 (Base + RP1_PLL_VIDEO_BASE + 0x00);
++    mDiag.PllPwr     = MmioRead32 (Base + RP1_PLL_VIDEO_BASE + 0x04);
++    mDiag.PllFbInt   = MmioRead32 (Base + RP1_PLL_VIDEO_BASE + 0x08);
++    mDiag.PllFbFrac  = MmioRead32 (Base + RP1_PLL_VIDEO_BASE + 0x0C);
++    mDiag.PllPrim    = MmioRead32 (Base + RP1_PLL_VIDEO_BASE + 0x10);
++    mDiag.ClkDpiCtrl = MmioRead32 (Base + RP1_CLOCKS_VIDEO_BASE + 0x10);
++    mDiag.ClkDpiDiv  = MmioRead32 (Base + RP1_CLOCKS_VIDEO_BASE + 0x14);
++    mDiag.ClkDpiSel  = MmioRead32 (Base + RP1_CLOCKS_VIDEO_BASE + 0x1C);
++    mDiag.VocfgSel   = MmioRead32 (Base + RP1_VIDEO_OUT_CFG_BASE + 0x00);
++    mDiag.DpiCtrl    = MmioRead32 (Base + RP1_VIDEO_OUT_DPI_BASE + 0x00);
++    mDiag.DpiStatus  = MmioRead32 (Base + RP1_VIDEO_OUT_DPI_BASE + 0x3C);
++    mDiag.DpiIrqFlags = MmioRead32 (Base + RP1_VIDEO_OUT_DPI_BASE + 0x08);
++    mDiag.DpiPanics  = MmioRead32 (Base + RP1_VIDEO_OUT_DPI_BASE + 0x38);
++    mDiag.Gpio0Ctrl  = MmioRead32 (Base + RP1_IO_BANK0_BASE + 0x04);
++    mDiag.Gpio25Ctrl = MmioRead32 (Base + RP1_IO_BANK0_BASE + 25 * 8 + 0x04);
++    mDiag.Gpio18Ctrl = MmioRead32 (Base + RP1_IO_BANK0_BASE + BL_GPIO * 8 + 0x04);
++    mDiag.Gpio18Pad  = MmioRead32 (Base + RP1_PADS_BANK0_BASE + BL_GPIO * 4 + 0x04);
++    mDiag.RioOut     = MmioRead32 (Base + RP1_SYS_RIO0_BASE + 0x00);
++    mDiag.RioOe      = MmioRead32 (Base + RP1_SYS_RIO0_BASE + 0x04);
++    mDiag.RioIn      = MmioRead32 (Base + RP1_SYS_RIO0_BASE + 0x08);
++    mDiag.Pwm0Global = MmioRead32 (Base + RP1_PWM0_BASE);
++    mDiag.Pwm0Ch2Ctrl  = MmioRead32 (Base + RP1_PWM0_BASE + DIAG_PWM0_CH_CTRL (BL_PWM_CHANNEL));
++    mDiag.Pwm0Ch2Range = MmioRead32 (Base + RP1_PWM0_BASE + DIAG_PWM0_CH_RANGE (BL_PWM_CHANNEL));
++    mDiag.Pwm0Ch2Duty  = MmioRead32 (Base + RP1_PWM0_BASE + DIAG_PWM0_CH_DUTY (BL_PWM_CHANNEL));
++    mDiag.ClkPwm0Ctrl  = MmioRead32 (Base + RP1_CLOCKS_MAIN_BASE + DIAG_CLK_PWM0_CTRL);
++  }
++  gRT->SetVariable (L"Rp1DpiStatus", &gRpiPlatformFormSetGuid,
++    EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS,
++    sizeof (mDiag), &mDiag);
++}
++
++UINT8
++Rp1DpiGetMode (
++  VOID
++  )
++{
++  RP1_DPI_MODE_VARSTORE_DATA  Var;
++  UINTN                       Size;
++  EFI_STATUS                  Status;
++
++  Var.Value = RP1_DPI_DEFAULT_MODE;
++  Size = sizeof (Var);
++  Status = gRT->GetVariable (L"Rp1DpiMode", &gRpiPlatformFormSetGuid, NULL, &Size, &Var);
++  if (EFI_ERROR (Status) || (Size != sizeof (Var))) {
++    Var.Value = RP1_DPI_DEFAULT_MODE;
++  }
++  if (Var.Value > RP1_DPI_MODE_FORCE) {
++    Var.Value = RP1_DPI_MODE_HDMI;
++  }
++
++  //
++  // A device-tree boot hands RP1 to Linux with its BARs and bus-master bit
++  // cleared at ExitBootServices (Rp1PrepareForFdtBoot): a DMA engine left
++  // running there would fault. Linux's own drm-rp1-dpi drives the panel.
++  //
++  if (PcdGet32 (PcdSystemTableMode) == SYSTEM_TABLE_MODE_DT) {
++    return RP1_DPI_MODE_HDMI;
++  }
++  return Var.Value;
++}
++
++STATIC
++EFI_STATUS
++Rp1DpiLocate (
++  OUT RP1_BUS_PROTOCOL  **Rp1Bus,
++  OUT RP1_IO_PROTOCOL   **Rp1Io
++  )
++{
++  EFI_STATUS           Status;
++  EFI_HANDLE           *Handles;
++  UINTN                Count;
++  UINTN                Index;
++  UINTN                Pass;
++  EFI_PCI_IO_PROTOCOL  *PciIo;
++  UINT32               Id;
++
++  //
++  // DisplayDxe can start before BDS has connected the RP1 PCI function to
++  // Rp1BusDxe (PlatformBm only connects root bridges non-recursively).
++  //
++  for (Pass = 0; Pass < 3; Pass++) {
++    Status = gBS->LocateProtocol (&gRp1BusProtocolGuid, NULL, (VOID **)Rp1Bus);
++    if (!EFI_ERROR (Status)) {
++      Status = gBS->LocateProtocol (&gRp1IoProtocolGuid, NULL, (VOID **)Rp1Io);
++      if (!EFI_ERROR (Status)) {
++        return EFI_SUCCESS;
++      }
++    }
++
++    if (Pass == 0) {
++      Status = gBS->LocateHandleBuffer (ByProtocol, &gEfiPciIoProtocolGuid, NULL, &Count, &Handles);
++      if (EFI_ERROR (Status)) {
++        continue;
++      }
++      for (Index = 0; Index < Count; Index++) {
++        if (EFI_ERROR (gBS->HandleProtocol (Handles[Index], &gEfiPciIoProtocolGuid, (VOID **)&PciIo))) {
++          continue;
++        }
++        if (EFI_ERROR (PciIo->Pci.Read (PciIo, EfiPciIoWidthUint32, PCI_VENDOR_ID_OFFSET, 1, &Id))) {
++          continue;
++        }
++        if (Id == ((PCI_DEVICE_ID_RP1 << 16) | PCI_VENDOR_ID_RPILTD)) {
++          gBS->ConnectController (Handles[Index], NULL, NULL, FALSE);
++        }
++      }
++      FreePool (Handles);
++    } else if (Pass == 1) {
++      Status = gBS->LocateHandleBuffer (ByProtocol, &gEfiPciRootBridgeIoProtocolGuid, NULL, &Count, &Handles);
++      if (EFI_ERROR (Status)) {
++        continue;
++      }
++      for (Index = 0; Index < Count; Index++) {
++        gBS->ConnectController (Handles[Index], NULL, NULL, TRUE);
++      }
++      FreePool (Handles);
++    }
++  }
++  return EFI_NOT_FOUND;
++}
++
++STATIC
++EFI_STATUS
++Rp1DpiWaitIdle (
++  IN UINTN  Dpi
++  )
++{
++  UINTN  Timeout;
++
++  for (Timeout = 0; Timeout < 1000; Timeout++) {   // 100 ms (> one 58 Hz frame)
++    if ((MmioRead32 (Dpi + DPI_STATUS) & DPI_STATUS_BUSY_MASK) == 0) {
++      return EFI_SUCCESS;
++    }
++    MicroSecondDelay (100);
++  }
++  return EFI_TIMEOUT;
++}
++
++/**
++  Pick PLL_VIDEO settings the same way the Linux DPI driver does: the primary
++  post-divided output is the pixel clock doubled until >= 100 MHz, the VCO is
++  an even multiple of it in roughly 1.0-1.33 GHz, CLK_DPI divides back down.
++**/
++STATIC
++EFI_STATUS
++Rp1DpiSetClock (
++  IN UINTN   Base,
++  IN UINT32  PixelHz
++  )
++{
++  UINTN   Pll;
++  UINTN   Clk;
++  UINT32  FDiv;
++  UINT32  ClkDiv;
++  UINT64  FVco;
++  UINT32  PostDiv;
++  UINT32  Div1;
++  UINT32  Div2;
++  UINT32  FbInt;
++  UINT32  FbFrac;
++  UINT32  Prim;
++  UINT32  D1;
++  UINT32  D2;
++  UINTN   Timeout;
++
++  Pll = Base + RP1_PLL_VIDEO_BASE;
++  Clk = Base + RP1_CLOCKS_VIDEO_BASE;
++
++  FDiv = PixelHz;
++  ClkDiv = 1;
++  while (FDiv < 100000000U) {
++    FDiv *= 2;
++    ClkDiv *= 2;
++  }
++  PostDiv = 2 * ((500000000U + FDiv - 1) / FDiv);
++  FVco = (UINT64)FDiv * PostDiv;
++
++  // Primary output divider = Div1 * Div2, both 1..7, Div2 <= Div1.
++  Div1 = 0;
++  Div2 = 0;
++  for (D1 = 1; (D1 <= 7) && (Div1 == 0); D1++) {
++    for (D2 = 1; D2 <= D1; D2++) {
++      if (D1 * D2 == PostDiv) {
++        Div1 = D1;
++        Div2 = D2;
++        break;
++      }
++    }
++  }
++  if ((Div1 == 0) || (ClkDiv > 0xFF)) {
++    return EFI_UNSUPPORTED;
++  }
++
++  // Feedback divider in 24-bit fixed point against the 50 MHz crystal (REFDIV 1).
++  FbInt = (UINT32)DivU64x32 (FVco, RP1_XOSC_HZ);
++  FbFrac = (UINT32)DivU64x32 (
++                     LShiftU64 (FVco - MultU64x32 (FbInt, RP1_XOSC_HZ), 24) + RP1_XOSC_HZ / 2,
++                     RP1_XOSC_HZ
++                     );
++  if (FbFrac > 0xFFFFFF) {
++    FbFrac = 0xFFFFFF;
++  }
++
++  DEBUG ((DEBUG_INFO, "RP1 DPI: pixel %u Hz, VCO %lu Hz (fb %u + %u/2^24), prim /%u/%u, dpi /%u\n",
++    PixelHz, FVco, FbInt, FbFrac, Div1, Div2, ClkDiv));
++
++  if ((MmioRead32 (Clk + CLK_VEC_CTRL) & CLK_CTRL_ENABLE) != 0) {
++    // VEC (composite) shares PLL_VIDEO; firmware should never have enabled it.
++    DEBUG ((DEBUG_WARN, "RP1 DPI: VEC clock is running, reprogramming PLL_VIDEO anyway\n"));
++  }
++
++  // Gate the DPI clock while its source changes.
++  MmioAnd32 (Clk + CLK_DPI_CTRL, ~(UINT32)CLK_CTRL_ENABLE);
++  MicroSecondDelay (10);
++
++  // Reprogram the PLL from a powered-down state.
++  MmioWrite32 (Pll + PLL_PWR, PLL_PWR_ALL_DOWN);
++  MmioWrite32 (Pll + PLL_FBDIV_INT, FbInt);
++  MmioWrite32 (Pll + PLL_FBDIV_FRAC, FbFrac);
++  MmioWrite32 (Pll + PLL_CS, 1);                                  // REFDIV = 1
++  Prim = MmioRead32 (Pll + PLL_PRIM);
++  Prim &= ~(PLL_PRIM_DIV1_MASK | PLL_PRIM_DIV2_MASK);
++  Prim |= (Div1 << PLL_PRIM_DIV1_SHIFT) | (Div2 << PLL_PRIM_DIV2_SHIFT);
++  MmioWrite32 (Pll + PLL_PRIM, Prim);
++  // Power up VCO, post dividers and (for a fractional divider) the DSM.
++  MmioWrite32 (Pll + PLL_PWR, (FbFrac != 0) ? 0 : PLL_PWR_DSMPD);
++
++  for (Timeout = 0; (MmioRead32 (Pll + PLL_CS) & PLL_CS_LOCK) == 0; Timeout++) {
++    if (Timeout >= 10000) {            // 100 ms
++      DEBUG ((DEBUG_ERROR, "RP1 DPI: PLL_VIDEO did not lock (CS=0x%08x PWR=0x%08x)\n",
++        MmioRead32 (Pll + PLL_CS), MmioRead32 (Pll + PLL_PWR)));
++      return EFI_DEVICE_ERROR;
++    }
++    MicroSecondDelay (10);
++  }
++
++  // CLK_DPI = pll_video / ClkDiv.
++  MmioWrite32 (Clk + CLK_DPI_DIV_INT, ClkDiv);
++  MmioAndThenOr32 (Clk + CLK_DPI_CTRL, ~CLK_CTRL_AUXSRC_MASK,
++                   CLK_DPI_AUX_PLL_VIDEO << CLK_CTRL_AUXSRC_SHIFT);
++  MicroSecondDelay (10);
++  MmioOr32 (Clk + CLK_DPI_CTRL, CLK_CTRL_ENABLE);
++  MicroSecondDelay (10);
++
++  DEBUG ((DEBUG_INFO, "RP1 DPI: PLL CS=0x%08x PRIM=0x%08x, CLK_DPI CTRL=0x%08x DIV=%u SEL=0x%x\n",
++    MmioRead32 (Pll + PLL_CS), MmioRead32 (Pll + PLL_PRIM),
++    MmioRead32 (Clk + CLK_DPI_CTRL), MmioRead32 (Clk + CLK_DPI_DIV_INT),
++    MmioRead32 (Clk + CLK_DPI_SEL)));
++  return EFI_SUCCESS;
++}
++
++/**
++  Switch the panel backlight on (GPIO18, active high). Called once the DPI
++  DMA is armed, never in HDMI mode. Failures are recorded, not fatal: the
++  picture is still being scanned out, only possibly unlit.
++**/
++STATIC
++VOID
++Rp1DpiBacklightOn (
++  IN RP1_IO_PROTOCOL  *Rp1Io
++  )
++{
++  RP1_GPIO_CONFIG  PinConfig;
++  EFI_STATUS       Status;
++
++  ZeroMem (&PinConfig, sizeof (PinConfig));
++  PinConfig.Pull = RP1_GPIO_PULL_NONE;     // R102 100k pull-up on the board
++
++  if (RP1_DPI_BACKLIGHT_PERCENT == 0) {
++    mDiag.BlMode = RP1_DPI_BL_UNTOUCHED;
++    mDiag.BlStatus = EFI_SUCCESS;
++    return;
++  }
++
++  if (RP1_DPI_BACKLIGHT_PERCENT < 100) {
++    // Channel first, then route the pin to it, so the pad never sees a
++    // half-configured PWM. The clock is XOSC / 1 (Rp1Io), 20 ns resolution.
++    Status = Rp1Io->ConfigurePwm (Rp1Io, BL_PWM_CONTROLLER, BL_PWM_CHANNEL,
++                       BL_PWM_PERIOD_NS,
++                       (UINT64)BL_PWM_PERIOD_NS * RP1_DPI_BACKLIGHT_PERCENT / 100,
++                       FALSE, TRUE);
++    if (!EFI_ERROR (Status)) {
++      PinConfig.Function = BL_GPIO_FUNC_PWM0;
++      Status = Rp1Io->ConfigureGpio (Rp1Io, BL_GPIO, &PinConfig);
++    }
++    mDiag.BlStatus = (UINT64)Status;
++    if (!EFI_ERROR (Status)) {
++      mDiag.BlMode = RP1_DPI_BL_PWM;
++      DEBUG ((DEBUG_INFO, "RP1 DPI: backlight PWM0.%u %u%%\n", BL_PWM_CHANNEL,
++        RP1_DPI_BACKLIGHT_PERCENT));
++      return;
++    }
++    DEBUG ((DEBUG_WARN, "RP1 DPI: backlight PWM failed (%r), using GPIO high\n", Status));
++    Rp1Io->ConfigurePwm (Rp1Io, BL_PWM_CONTROLLER, BL_PWM_CHANNEL, 0, 0, FALSE, FALSE);
++  }
++
++  // Plain GPIO (RIO) output, latch high before the output is enabled.
++  PinConfig.Function = RP1_GPIO_FUNCTION;
++  PinConfig.Output = TRUE;
++  PinConfig.Value = TRUE;
++  Status = Rp1Io->ConfigureGpio (Rp1Io, BL_GPIO, &PinConfig);
++  mDiag.BlStatus = (UINT64)Status;
++  if (EFI_ERROR (Status)) {
++    mDiag.BlMode = RP1_DPI_BL_FAILED;
++  } else {
++    mDiag.BlMode = (RP1_DPI_BACKLIGHT_PERCENT < 100) ? RP1_DPI_BL_GPIO_FALLBACK : RP1_DPI_BL_GPIO_HIGH;
++  }
++  DEBUG ((EFI_ERROR (Status) ? DEBUG_ERROR : DEBUG_INFO,
++    "RP1 DPI: backlight GPIO%u high: %r\n", BL_GPIO, Status));
++}
++
++EFI_STATUS
++Rp1DpiStart (
++  OUT EFI_PHYSICAL_ADDRESS  *FbBase,
++  OUT UINTN                 *FbSize,
++  OUT UINTN                 *FbPitch,
++  OUT UINT32                *Width,
++  OUT UINT32                *Height
++  )
++{
++  EFI_STATUS            Status;
++  RP1_BUS_PROTOCOL      *Rp1Bus;
++  RP1_IO_PROTOCOL       *Rp1Io;
++  RP1_GPIO_CONFIG       PinConfig;
++  UINTN                 Base;
++  UINTN                 Dpi;
++  UINTN                 Cfg;
++  UINTN                 Index;
++  UINT32                HTotal;
++  UINT32                HSyncStart;
++  UINT32                VTotal;
++  UINT32                VSyncStart;
++  UINT32                Ctrl;
++  EFI_PHYSICAL_ADDRESS  Fb;
++  UINT32                Stage;
++
++  Stage = RP1_DPI_STAGE_ALLOC;
++  if (mDpiRunning) {
++    goto Done;
++  }
++
++  Status = Rp1DpiLocate (&Rp1Bus, &Rp1Io);
++  if (EFI_ERROR (Status)) {
++    DEBUG ((DEBUG_ERROR, "RP1 DPI: RP1 bus not available: %r\n", Status));
++    Rp1DpiPublishDiag (0, RP1_DPI_STAGE_LOCATE, EFI_NOT_FOUND);
++    return EFI_NOT_FOUND;
++  }
++
++  Base = (UINTN)Rp1Bus->GetPeripheralBase (Rp1Bus);
++  Dpi = Base + RP1_VIDEO_OUT_DPI_BASE;
++  Cfg = Base + RP1_VIDEO_OUT_CFG_BASE;
++  if ((Base == 0) || (MmioRead32 (Cfg + VOCFG_BLOCK_ID) != VOCFG_BLOCK_ID_VALUE)) {
++    DEBUG ((DEBUG_ERROR, "RP1 DPI: VIDEO_OUT_CFG id mismatch at 0x%lx\n", (UINT64)Cfg));
++    Rp1DpiPublishDiag (Base, RP1_DPI_STAGE_ID, EFI_DEVICE_ERROR);
++    return EFI_DEVICE_ERROR;
++  }
++
++  //
++  // Framebuffer: reserved memory so the OS never reuses it while the DMA
++  // keeps reading it after ExitBootServices. The PCIe inbound window set up
++  // by Bcm2712PciHostBridgeLib is identity (bus == CPU address), as already
++  // relied upon by the RP1 xHCI controllers.
++  //
++  Fb = FB_MAX_ADDRESS;
++  Status = gBS->AllocatePages (AllocateMaxAddress, EfiReservedMemoryType,
++                  EFI_SIZE_TO_PAGES (FB_SIZE), &Fb);
++  if (EFI_ERROR (Status)) {
++    DEBUG ((DEBUG_ERROR, "RP1 DPI: framebuffer allocation failed: %r\n", Status));
++    Rp1DpiPublishDiag (Base, RP1_DPI_STAGE_ALLOC, Status);
++    return Status;
++  }
++  ZeroMem ((VOID *)(UINTN)Fb, FB_SIZE);
++  WriteBackInvalidateDataCacheRange ((VOID *)(UINTN)Fb, FB_SIZE);
++
++  // Stop the DMA if something (an earlier stage) left it running.
++  Ctrl = MmioRead32 (Dpi + DPI_CTRL);
++  if ((Ctrl & (DPI_CTRL_ARM | DPI_CTRL_AUTO_REPEAT)) != 0) {
++    MmioWrite32 (Dpi + DPI_CTRL, Ctrl & ~(UINT32)(DPI_CTRL_ARM | DPI_CTRL_AUTO_REPEAT));
++    Rp1DpiWaitIdle (Dpi);
++  }
++  MmioWrite32 (Dpi + DPI_IRQ_EN, 0);
++
++  Stage = RP1_DPI_STAGE_CLOCK;
++  Status = Rp1DpiSetClock (Base, PANEL_PIXEL_CLOCK_HZ);
++  if (EFI_ERROR (Status)) {
++    goto Fail;
++  }
++
++  // VIDEO_OUT_CFG: DPI to pads, VEC memories and VDAC off, PCLK polarity.
++  MmioWrite32 (Cfg + VOCFG_MEM_PD, VOCFG_MEM_PD_VEC);
++  MmioWrite32 (Cfg + VOCFG_TEST_OVERRIDE, VOCFG_TEST_OVR_VDAC);
++  MmioWrite32 (Cfg + VOCFG_SEL, PANEL_PCLK_NEGEDGE ? VOCFG_SEL_PCLK_INV : 0);
++  MmioWrite32 (Cfg + VOCFG_VDAC_CFG, 0);
++  MmioWrite32 (Cfg + VOCFG_INTE, 0);          // polled firmware, no MSI-X
++
++  // Pin mux: GPIO0-9, 12-17, 20-25 -> DPI (alt1), no pulls.
++  Stage = RP1_DPI_STAGE_PINS;
++  ZeroMem (&PinConfig, sizeof (PinConfig));
++  PinConfig.Function = RP1_FUNC_DPI;
++  PinConfig.Pull = RP1_GPIO_PULL_NONE;
++  for (Index = 0; Index < ARRAY_SIZE (mDpiPins); Index++) {
++    Status = Rp1Io->ConfigureGpio (Rp1Io, mDpiPins[Index], &PinConfig);
++    if (EFI_ERROR (Status)) {
++      DEBUG ((DEBUG_ERROR, "RP1 DPI: GPIO%u mux failed: %r\n", mDpiPins[Index], Status));
++      goto Fail;
++    }
++  }
++
++  //
++  // Pixel format: memory is XRGB8888 little-endian (bytes B,G,R,X = GOP
++  // PixelBlueGreenRedReserved8BitPerColor); output RGB666 "CPADHI" so that
++  // R7..R2 / G7..G2 / B7..B2 land on GPIO25..20 / 17..12 / 9..4.
++  //
++  MmioWrite32 (Dpi + DPI_IMASK, DPI_RGB10 (0x3FC, 0x3FC, 0x3FC));
++  MmioWrite32 (Dpi + DPI_OMASK, DPI_RGB10 (0x3F0, 0x3F0, 0x3F0));
++  MmioWrite32 (Dpi + DPI_SHIFT, DPI_SHIFT_IN (23, 15, 7) | DPI_SHIFT_OUT (27, 17, 7));
++  MmioWrite32 (Dpi + DPI_RGBSZ, DPI_RGBSZ_BPP (3));
++  MmioWrite32 (Dpi + DPI_QOS, (0xB << 4) | (0x2 << 8) | (0x8 << 12) | (0x7 << 16));
++
++  HSyncStart = PANEL_HACTIVE + PANEL_HFP;
++  HTotal     = HSyncStart + PANEL_HSYNC + PANEL_HBP;
++  VSyncStart = PANEL_VACTIVE + PANEL_VFP;
++  VTotal     = VSyncStart + PANEL_VSYNC + PANEL_VBP;
++  MmioWrite32 (Dpi + DPI_VISIBLE,     DPI_RC (PANEL_VACTIVE, PANEL_HACTIVE));
++  MmioWrite32 (Dpi + DPI_SYNC_WIDTH,  DPI_RC (PANEL_VSYNC, PANEL_HSYNC));
++  MmioWrite32 (Dpi + DPI_BACK_PORCH,  DPI_RC (VTotal - VSyncStart, HTotal - HSyncStart));
++  MmioWrite32 (Dpi + DPI_FRONT_PORCH, DPI_RC (PANEL_VFP, PANEL_HFP));
++  MmioWrite32 (Dpi + DPI_IRQ_FLAGS, MAX_UINT32);
++
++  Stage = RP1_DPI_STAGE_IDLE;
++  if (Rp1DpiWaitIdle (Dpi) != EFI_SUCCESS) {
++    DEBUG ((DEBUG_ERROR, "RP1 DPI: still busy (STATUS=0x%x), not arming\n",
++      MmioRead32 (Dpi + DPI_STATUS)));
++    Status = EFI_DEVICE_ERROR;
++    goto Fail;
++  }
++
++  Ctrl = DPI_CTRL_ARM | DPI_CTRL_AUTO_REPEAT | DPI_CTRL_HIGH_WATER (448) |
++         DPI_CTRL_HBP_EN | DPI_CTRL_HFP_EN | DPI_CTRL_HSYNC_EN |
++         DPI_CTRL_VBP_EN | DPI_CTRL_VFP_EN | DPI_CTRL_VSYNC_EN;
++  if (PANEL_HSYNC_ACTIVE_LOW) {
++    Ctrl |= DPI_CTRL_HSYNC_POL;
++  }
++  if (PANEL_VSYNC_ACTIVE_LOW) {
++    Ctrl |= DPI_CTRL_VSYNC_POL;
++  }
++  if (PANEL_DE_ACTIVE_LOW) {
++    Ctrl |= DPI_CTRL_DEN_POL;
++  }
++  MmioWrite32 (Dpi + DPI_CTRL, Ctrl);
++
++  // Writing the low address word kicks off the (auto-repeating) DMA.
++  MmioWrite32 (Dpi + DPI_STRIDE, FB_PITCH);
++  MmioWrite32 (Dpi + DPI_ADDR_HI, (UINT32)RShiftU64 (Fb, 32));
++  MmioWrite32 (Dpi + DPI_ADDR_LO, (UINT32)Fb);
++
++  MicroSecondDelay (40000);   // a couple of frames
++  DEBUG ((DEBUG_INFO, "RP1 DPI: %ux%u fb 0x%lx, CTRL=0x%08x STATUS=0x%08x IRQ=0x%08x PANICS=0x%08x\n",
++    PANEL_HACTIVE, PANEL_VACTIVE, Fb, MmioRead32 (Dpi + DPI_CTRL), MmioRead32 (Dpi + DPI_STATUS),
++    MmioRead32 (Dpi + DPI_IRQ_FLAGS), MmioRead32 (Dpi + DPI_PANICS)));
++
++  mDpiFb = Fb;
++  mDpiRunning = TRUE;
++
++  // Only now light the panel: the framebuffer (black) is being scanned out.
++  Rp1DpiBacklightOn (Rp1Io);
++  Rp1DpiPublishDiag (Base, RP1_DPI_STAGE_RUNNING, EFI_SUCCESS);
++
++Done:
++  *FbBase  = mDpiFb;
++  *FbSize  = FB_SIZE;
++  *FbPitch = FB_PITCH;
++  *Width   = PANEL_HACTIVE;
++  *Height  = PANEL_VACTIVE;
++  return EFI_SUCCESS;
++
++Fail:
++  Rp1DpiPublishDiag (Base, Stage, Status);
++  gBS->FreePages (Fb, EFI_SIZE_TO_PAGES (FB_SIZE));
++  return Status;
++}
+diff --git a/Platform/RaspberryPi/Drivers/DisplayDxe/Rp1Dpi.h b/Platform/RaspberryPi/Drivers/DisplayDxe/Rp1Dpi.h
+new file mode 100644
+index 0000000..d61453f
+--- /dev/null
++++ b/Platform/RaspberryPi/Drivers/DisplayDxe/Rp1Dpi.h
+@@ -0,0 +1,52 @@
++/** @file
++ *
++ *  RP1 DPI (parallel RGB) scan-out used as a firmware GOP framebuffer.
++ *
++ *  Written for the TypixDeck CM5 carrier (3.2" 1024x768 RGB666 panel on
++ *  RP1 GPIO0-25). Register layout and programming order were derived from the
++ *  Raspberry Pi Linux drivers drm-rp1-dpi, clk-rp1 and pinctrl-rp1 (GPL-2.0,
++ *  used as hardware documentation only; no code was copied).
++ *
++ *  SPDX-License-Identifier: BSD-2-Clause-Patent
++ *
++ **/
++
++#ifndef RP1_DPI_H_
++#define RP1_DPI_H_
++
++#include <Uefi.h>
++
++//
++// Display output selection, stored in the NV variable L"Rp1DpiMode"
++// (gRpiPlatformFormSetGuid, RP1_DPI_MODE_VARSTORE_DATA). See
++// RpiPlatformVarStoreData.h for the values.
++//
++UINT8
++Rp1DpiGetMode (
++  VOID
++  );
++
++/**
++  Program RP1 PLL_VIDEO / CLK_DPI, the DPI pin mux, VIDEO_OUT_CFG and the DPI
++  DMA engine, and start continuous scan-out of a newly allocated framebuffer.
++
++  The framebuffer is EfiReservedMemoryType below 3 GiB (32bpp, B-G-R-X byte
++  order), so it survives ExitBootServices and the OS can keep using it as the
++  boot framebuffer while the DPI DMA keeps refreshing the panel on its own.
++
++  Idempotent: a second call returns the framebuffer from the first call.
++
++  @retval EFI_SUCCESS      Scan-out running; outputs are valid.
++  @retval EFI_NOT_FOUND    RP1 not present / not enumerated.
++  @retval EFI_DEVICE_ERROR Unexpected RP1 register contents or PLL lock timeout.
++**/
++EFI_STATUS
++Rp1DpiStart (
++  OUT EFI_PHYSICAL_ADDRESS  *FbBase,
++  OUT UINTN                 *FbSize,
++  OUT UINTN                 *FbPitch,
++  OUT UINT32                *Width,
++  OUT UINT32                *Height
++  );
++
++#endif // RP1_DPI_H_
+diff --git a/Platform/RaspberryPi/RPi5/Drivers/RpiPlatformDxe/RpiPlatformDxe.c b/Platform/RaspberryPi/RPi5/Drivers/RpiPlatformDxe/RpiPlatformDxe.c
+index fb77ff7..896c612 100644
+--- a/Platform/RaspberryPi/RPi5/Drivers/RpiPlatformDxe/RpiPlatformDxe.c
++++ b/Platform/RaspberryPi/RPi5/Drivers/RpiPlatformDxe/RpiPlatformDxe.c
+@@ -14,6 +14,8 @@
+ #include <Library/DevicePathLib.h>
+ #include <Library/HiiLib.h>
+ #include <Library/UefiBootServicesTableLib.h>
++#include <Library/UefiRuntimeServicesTableLib.h>
++#include <RpiPlatformVarStoreData.h>
+ 
+ #include "ConfigTable.h"
+ #include "Peripherals.h"
+@@ -87,6 +89,33 @@ InstallHiiPages (
+   return EFI_SUCCESS;
+ }
+ 
++// TYPIXDECK-DPI: create L"Rp1DpiMode" so the Display form has backing storage.
++// DisplayDxe reads it (and falls back to RP1_DPI_DEFAULT_MODE if missing).
++STATIC
++VOID
++SetupRp1DpiVariable (
++  VOID
++  )
++{
++  EFI_STATUS                  Status;
++  UINTN                       Size;
++  RP1_DPI_MODE_VARSTORE_DATA  Rp1DpiMode;
++
++  Size = sizeof (Rp1DpiMode);
++  Status = gRT->GetVariable (L"Rp1DpiMode", &gRpiPlatformFormSetGuid,
++                  NULL, &Size, &Rp1DpiMode);
++  if (EFI_ERROR (Status)) {
++    Rp1DpiMode.Value = RP1_DPI_DEFAULT_MODE;
++    Status = gRT->SetVariable (
++                    L"Rp1DpiMode",
++                    &gRpiPlatformFormSetGuid,
++                    EFI_VARIABLE_NON_VOLATILE | EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS,
++                    sizeof (Rp1DpiMode),
++                    &Rp1DpiMode);
++    ASSERT_EFI_ERROR (Status);
++  }
++}
++
+ STATIC
+ VOID
+ EFIAPI
+@@ -96,6 +125,7 @@ SetupVariables (
+ {
+   SetupConfigTableVariables ();
+   SetupPeripheralVariables ();
++  SetupRp1DpiVariable ();
+ }
+ 
+ STATIC
+diff --git a/Platform/RaspberryPi/RPi5/Drivers/RpiPlatformDxe/RpiPlatformDxeHii.uni b/Platform/RaspberryPi/RPi5/Drivers/RpiPlatformDxe/RpiPlatformDxeHii.uni
+index 0d29271..915f0dd 100644
+--- a/Platform/RaspberryPi/RPi5/Drivers/RpiPlatformDxe/RpiPlatformDxeHii.uni
++++ b/Platform/RaspberryPi/RPi5/Drivers/RpiPlatformDxe/RpiPlatformDxeHii.uni
+@@ -86,3 +86,17 @@
+ #string STR_PCIE_LINK_SPEED_GEN1                           #language en-US "Gen 1 (2.5 GT/s)"
+ #string STR_PCIE_LINK_SPEED_GEN2                           #language en-US "Gen 2 (5 GT/s)"
+ #string STR_PCIE_LINK_SPEED_GEN3                           #language en-US "Gen 3 (8 GT/s)"
++
++/*
++ * Display configuration (TYPIXDECK-DPI)
++ */
++#string STR_DISPLAY_FORM_TITLE                             #language en-US "Display"
++#string STR_DISPLAY_FORM_HELP                              #language en-US "Choose which display the firmware (and the OS boot framebuffer) uses."
++#string STR_RP1_DPI_MODE_PROMPT                            #language en-US "Firmware Display Output"
++#string STR_RP1_DPI_MODE_HELP                              #language en-US "HDMI - stock behaviour; the RP1 DPI pins are not touched.\n\n"
++                                                                           "Auto - use HDMI when a monitor with an EDID is connected, otherwise drive the TypixDeck 3.2\" 1024x768 RGB panel on RP1 GPIO0-25 (DPI, RGB666).\n\n"
++                                                                           "RP1 DPI - always drive the RGB panel (falls back to HDMI only if DPI setup fails).\n\n"
++                                                                           "Only one display is exposed to the OS. Do not use the DPI modes on boards with other hardware on GPIO0-25. Ignored in Device Tree mode."
++#string STR_RP1_DPI_MODE_HDMI                              #language en-US "HDMI"
++#string STR_RP1_DPI_MODE_AUTO                              #language en-US "Auto (HDMI if connected, else RP1 DPI 1024x768)"
++#string STR_RP1_DPI_MODE_FORCE                             #language en-US "RP1 DPI 1024x768"
+diff --git a/Platform/RaspberryPi/RPi5/Drivers/RpiPlatformDxe/RpiPlatformDxeHii.vfr b/Platform/RaspberryPi/RPi5/Drivers/RpiPlatformDxe/RpiPlatformDxeHii.vfr
+index 71b4321..a3808e1 100644
+--- a/Platform/RaspberryPi/RPi5/Drivers/RpiPlatformDxe/RpiPlatformDxeHii.vfr
++++ b/Platform/RaspberryPi/RPi5/Drivers/RpiPlatformDxe/RpiPlatformDxeHii.vfr
+@@ -46,6 +46,11 @@ formset
+       name  = AcpiPcie32BitBarSpaceSizeMB,
+       guid  = RPI_PLATFORM_FORMSET_GUID;
+ 
++    efivarstore RP1_DPI_MODE_VARSTORE_DATA,
++      attribute = EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS | EFI_VARIABLE_NON_VOLATILE,
++      name  = Rp1DpiMode,
++      guid  = RPI_PLATFORM_FORMSET_GUID;
++
+     efivarstore BCM2712_PCIE_CONTROLLER_SETTINGS,
+       attribute = EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS | EFI_VARIABLE_NON_VOLATILE,
+       name  = Pcie1Settings,
+@@ -64,6 +69,10 @@ formset
+       goto 0x1001,
+         prompt = STRING_TOKEN(STR_PCIE_FORM_TITLE),
+         help = STRING_TOKEN(STR_PCIE_FORM_HELP);
++
++      goto 0x1002,
++        prompt = STRING_TOKEN(STR_DISPLAY_FORM_TITLE),
++        help = STRING_TOKEN(STR_DISPLAY_FORM_HELP);
+     endform;
+ 
+     form formid = 0x1000,
+@@ -151,4 +160,17 @@ formset
+           option text = STRING_TOKEN(STR_PCIE_LINK_SPEED_GEN3), value = 3, flags = 0;
+         endoneof;
+     endform;
++    form formid = 0x1002,
++        title  = STRING_TOKEN(STR_DISPLAY_FORM_TITLE);
++
++        oneof varid = Rp1DpiMode.Value,
++          prompt      = STRING_TOKEN(STR_RP1_DPI_MODE_PROMPT),
++          help        = STRING_TOKEN(STR_RP1_DPI_MODE_HELP),
++          flags       = NUMERIC_SIZE_1 | INTERACTIVE | RESET_REQUIRED,
++          default     = RP1_DPI_DEFAULT_MODE,
++          option text = STRING_TOKEN(STR_RP1_DPI_MODE_HDMI), value = RP1_DPI_MODE_HDMI, flags = 0;
++          option text = STRING_TOKEN(STR_RP1_DPI_MODE_AUTO), value = RP1_DPI_MODE_AUTO, flags = 0;
++          option text = STRING_TOKEN(STR_RP1_DPI_MODE_FORCE), value = RP1_DPI_MODE_FORCE, flags = 0;
++        endoneof;
++    endform;
+ endformset;
+diff --git a/Platform/RaspberryPi/RPi5/Include/RpiPlatformVarStoreData.h b/Platform/RaspberryPi/RPi5/Include/RpiPlatformVarStoreData.h
+index 5b9bad5..a8b92cc 100644
+--- a/Platform/RaspberryPi/RPi5/Include/RpiPlatformVarStoreData.h
++++ b/Platform/RaspberryPi/RPi5/Include/RpiPlatformVarStoreData.h
+@@ -32,4 +32,22 @@ typedef struct {
+   UINT32 Value;
+ } ACPI_PCIE_32_BIT_BAR_SPACE_SIZE_MB_VARSTORE_DATA;
+ 
++//
++// TYPIXDECK-DPI: firmware display output (L"Rp1DpiMode", gRpiPlatformFormSetGuid).
++//   HDMI  - stock behaviour, RP1 DPI untouched.
++//   AUTO  - HDMI when the firmware reports a display with a usable EDID,
++//           otherwise drive the RP1 DPI panel (TypixDeck 3.2" 1024x768).
++//   FORCE - always the RP1 DPI panel (HDMI only as fallback if DPI fails).
++// Only one GOP is ever produced. Ignored when System Table Mode = Device Tree.
++//
++#define RP1_DPI_MODE_HDMI                           0
++#define RP1_DPI_MODE_AUTO                           1
++#define RP1_DPI_MODE_FORCE                          2
++#ifndef RP1_DPI_DEFAULT_MODE
++#define RP1_DPI_DEFAULT_MODE                        RP1_DPI_MODE_HDMI
++#endif
++typedef struct {
++  UINT8 Value;
++} RP1_DPI_MODE_VARSTORE_DATA;
++
+ #endif // __RPI_PLATFORM_VARSTORE_DATA_H__
+diff --git a/Platform/RaspberryPi/RPi5/RPi5.dsc b/Platform/RaspberryPi/RPi5/RPi5.dsc
+index b8fe472..0e499f9 100644
+--- a/Platform/RaspberryPi/RPi5/RPi5.dsc
++++ b/Platform/RaspberryPi/RPi5/RPi5.dsc
+@@ -34,6 +34,10 @@
+   DEFINE INCLUDE_TFTP_COMMAND    = FALSE
+   DEFINE DEBUG_PRINT_ERROR_LEVEL = 0x8000004F
+   DEFINE FILE_NVRAM              = FALSE
++  # TYPIXDECK-DPI: default of the Rp1DpiMode setup variable (0 HDMI, 1 Auto, 2 RP1 DPI).
++  DEFINE RP1_DPI_DEFAULT_MODE    = 0
++  # TYPIXDECK-DPI: backlight on RP1 GPIO18 in the DPI path (0 untouched, 1-99 PWM %, 100 GPIO high).
++  DEFINE RP1_DPI_BACKLIGHT_PERCENT = 100
+ 
+ !ifndef TFA_BUILD_ARTIFACTS
+   #
+@@ -261,11 +265,11 @@
+ ###################################################################################################
+ 
+ [BuildOptions]
+-  GCC:*_*_*_CC_FLAGS          = -DRPI_MODEL=5
++  GCC:*_*_*_CC_FLAGS          = -DRPI_MODEL=5 -DRP1_DPI_DEFAULT_MODE=$(RP1_DPI_DEFAULT_MODE) -DRP1_DPI_BACKLIGHT_PERCENT=$(RP1_DPI_BACKLIGHT_PERCENT)
+   GCC:*_*_*_PP_FLAGS          = -DRPI_MODEL=5
+   GCC:*_*_*_ASLPP_FLAGS       = -DRPI_MODEL=5
+   GCC:*_*_*_ASLCC_FLAGS       = -DRPI_MODEL=5
+-  GCC:*_*_*_VFRPP_FLAGS       = -DRPI_MODEL=5
++  GCC:*_*_*_VFRPP_FLAGS       = -DRPI_MODEL=5 -DRP1_DPI_DEFAULT_MODE=$(RP1_DPI_DEFAULT_MODE)
+   GCC:RELEASE_*_*_CC_FLAGS    = -DMDEPKG_NDEBUG -DNDEBUG
+ 
+ [BuildOptions.common.EDKII.DXE_RUNTIME_DRIVER]

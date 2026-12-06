@@ -1,0 +1,35 @@
+TEST ONLY (bisect): 0004+0005 compiled in, UsbHcdPowerReadyToBoot()/UsbHcdPowerLog() return at entry via a volatile flag
+so the code and image layout stay as in usb2arm but nothing of it ever runs. Apply after 0005.
+
+--- a/Platform/RaspberryPi/RPi5/Drivers/RpiPlatformDxe/UsbHcdPower.c
++++ b/Platform/RaspberryPi/RPi5/Drivers/RpiPlatformDxe/UsbHcdPower.c
+@@ -60,6 +60,9 @@
+ 
+ STATIC USB_HCD_POWER_STATUS2  mSt;
+ 
++// BISECT usb-code-inert: volatile so the compiler keeps all code (same layout), but it never runs.
++STATIC volatile BOOLEAN  mBisectInert = TRUE;
++
+ STATIC
+ EFI_FILE_PROTOCOL *
+ OpenBootVolume (
+@@ -211,6 +214,10 @@
+   UINT32                          Resp;
+   UINT32                          Index;
+   EFI_STATUS                      Status;
++
++  if (mBisectInert) {
++    return;
++  }
+ 
+   SetMem (&mSt, sizeof (mSt), 0xFF);
+   mSt.Version = 2;
+@@ -292,5 +299,8 @@
+   IN CONST CHAR8  *Message
+   )
+ {
++  if (mBisectInert) {
++    return;
++  }
+   LogLine ("%a", Message);
+ }

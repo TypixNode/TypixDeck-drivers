@@ -1,0 +1,548 @@
+BCM2712 DWC2 power domain (on top of 0004): file-armed one-shot power-on at ReadyToBoot with a log file
+on the boot volume, so experiments never repeat a hang and their progress survives a power cut.
+
+- RpiPlatformDxe/UsbHcdPower.c (new): at ReadyToBoot (ACPI mode) find the FAT volume holding RPI_EFI.fd;
+  if USBPWR.ARM exists, read the mode digit, DELETE the file and flush the volume, then:
+    1 SET_POWER_STATE(3, on) without the wait bit (Linux style) + GET_POWER_STATE polling (50 x 10 ms)
+    2 SET_POWER_STATE(3, on|wait) (the usb1 behaviour) + GET polling
+    3 SET_DOMAIN_STATE(7, 1) + GET_DOMAIN_STATE
+    4 read only: GET_POWER_STATE(3), GET_DOMAIN_STATE(7)
+  Every step (EFI status, firmware response word, state, duration) is appended to USBPWR.LOG and flushed.
+  Not armed: nothing is called (logs one line only if USBPWR.LOG already exists).
+  Volatile variable UsbHcdPowerStatus becomes version 2 (Version, Mode, Final, SetStatus, SetResponse,
+  SetState, GetState, Polls).
+- ConfigTable.c: the unconditional 0004 PowerOnUsbHcd() is replaced by UsbHcdPowerReadyToBoot(); a log
+  line after InstallAcpiTables().
+- RpiFirmware protocol Property(): extra optional out parameter FirmwareResponse (raw response word).
+Apply after 0004.
+
+--- a/Platform/RaspberryPi/Include/Protocol/RpiFirmware.h
++++ b/Platform/RaspberryPi/Include/Protocol/RpiFirmware.h
+@@ -224,11 +224,13 @@
+   // Boot-time only: one raw property-interface tag. Value holds the request
+   // (RequestSize bytes) and receives the response (up to BufferSize bytes);
+   // ResponseSize (optional) gets the length the firmware reports. Returns
+-  // EFI_UNSUPPORTED if the firmware did not answer the tag.
++  // EFI_UNSUPPORTED if the firmware did not answer the tag. FirmwareResponse
++  // (optional) gets the buffer response word (0x80000000 = success).
+   //
+   EFI_STATUS (EFIAPI *Property) (IN UINT32 Tag, IN OUT VOID *Value,
+                                  IN UINT32 BufferSize, IN UINT32 RequestSize,
+-                                 OUT UINT32 *ResponseSize OPTIONAL);
++                                 OUT UINT32 *ResponseSize OPTIONAL,
++                                 OUT UINT32 *FirmwareResponse OPTIONAL);
+ } RASPBERRY_PI_FIRMWARE_PROTOCOL;
+ 
+ extern EFI_GUID gRaspberryPiFirmwareProtocolGuid;
+--- a/Platform/RaspberryPi/Drivers/RpiFirmwareDxe/RpiFirmwareDxe.c
++++ b/Platform/RaspberryPi/Drivers/RpiFirmwareDxe/RpiFirmwareDxe.c
+@@ -1769,7 +1769,8 @@
+   IN OUT VOID    *Value,
+   IN     UINT32  BufferSize,
+   IN     UINT32  RequestSize,
+-  OUT    UINT32  *ResponseSize OPTIONAL
++  OUT    UINT32  *ResponseSize OPTIONAL,
++  OUT    UINT32  *FirmwareResponse OPTIONAL
+   )
+ {
+   RPI_FW_BUFFER_HEAD  *Head;
+@@ -1804,6 +1805,9 @@
+   Payload = TagHead + 1;
+   CopyMem (Payload, Value, RequestSize);
+   Status = MailboxTransaction (Length, RPI_MBOX_VC_CHANNEL, &Result);
++  if (FirmwareResponse != NULL) {
++    *FirmwareResponse = EFI_ERROR (Status) ? MAX_UINT32 : Head->Response;
++  }
+   if (!EFI_ERROR (Status)) {
+     RespLen = TagHead->TagValueSize & ~RPI_MBOX_VALUE_SIZE_RESPONSE_MASK;
+     if (Head->Response != RPI_MBOX_RESP_SUCCESS) {
+--- a/Platform/RaspberryPi/RPi5/Drivers/RpiPlatformDxe/ConfigTable.c
++++ b/Platform/RaspberryPi/RPi5/Drivers/RpiPlatformDxe/ConfigTable.c
+@@ -36,6 +36,7 @@
+ #include "PciMemory.h"
+ #include "Rp1Handoff.h"
+ #include "AcpiDeviceGraph.h"
++#include "UsbHcdPower.h"
+ 
+ //
+ // AcpiTables.inf
+@@ -827,104 +828,7 @@
+ #ifndef RPI_USB_HCD_POWER_ON
+ #define RPI_USB_HCD_POWER_ON  1
+ #endif
+-
+-//
+-// Firmware power domain of the BCM2712 DWC2 controller (usb@480000, ACPI USB0
+-// "RPI101A"). Linux (drivers/pmdomain/bcm/raspberrypi-power.c) always switches
+-// it with the legacy tag SET_POWER_STATE and device id 3, on every SoC; the
+-// newer SET_DOMAIN_STATE interface would use DT index RPI_POWER_DOMAIN_USB (6)
+-// plus one. Nothing else in the ACPI boot path turns it on, and DwUsbHostDxe
+-// (which does on Pi 3/4) is not part of RPi5.dsc.
+-//
+-#define USB_HCD_DOMAIN_NEW_ID  (6 + 1)
+-
+-typedef struct {              // all UINT32: no packing needed
+-  UINT32    Version;          // 1
+-  UINT32    Final;            // 1 = domain reported on
+-  UINT32    LegacySetStatus;  // EFI_STATUS (low 32 bits) of SET_POWER_STATE(3, on|wait)
+-  UINT32    LegacyGetStatus;  // EFI_STATUS of GET_POWER_STATE(3)
+-  UINT32    LegacyGetState;   // bit0 on, bit1 "no such device"; ~0 if not read
+-  UINT32    DomainSetStatus;  // EFI_STATUS of SET_DOMAIN_STATE(7, 1); ~0 if not tried
+-  UINT32    DomainGetStatus;  // EFI_STATUS of GET_DOMAIN_STATE(7); ~0 if not tried
+-  UINT32    DomainGetState;   // ~0 if not read
+-} USB_HCD_POWER_STATUS;
+-
+-STATIC
+-VOID
+-PowerOnUsbHcd (
+-  VOID
+-  )
+-{
+-  RASPBERRY_PI_FIRMWARE_PROTOCOL  *Firmware;
+-  USB_HCD_POWER_STATUS            St;
+-  EFI_STATUS                      Status;
+-  UINT32                          Buf[2];
+-  UINT32                          Len;
+-
+-  SetMem (&St, sizeof (St), 0xFF);
+-  St.Version = 1;
+-  St.Final = 0;
+-
+-  Status = gBS->LocateProtocol (&gRaspberryPiFirmwareProtocolGuid, NULL, (VOID **)&Firmware);
+-  if (EFI_ERROR (Status)) {
+-    DEBUG ((DEBUG_ERROR, "USB HCD power: no firmware protocol: %r\n", Status));
+-    return;
+-  }
+-
+-  Status = Firmware->SetPowerState (RPI_MBOX_POWER_STATE_USB_HCD, TRUE, TRUE);
+-  St.LegacySetStatus = (UINT32)Status;
+-  DEBUG ((EFI_ERROR (Status) ? DEBUG_ERROR : DEBUG_INFO,
+-    "USB HCD power: SET_POWER_STATE(%u, on|wait): %r\n", RPI_MBOX_POWER_STATE_USB_HCD, Status));
+-
+-  Buf[0] = RPI_MBOX_POWER_STATE_USB_HCD;
+-  Buf[1] = MAX_UINT32;
+-  Len = 0;
+-  Status = Firmware->Property (RPI_MBOX_GET_POWER_STATE, Buf, sizeof (Buf), sizeof (UINT32), &Len);
+-  St.LegacyGetStatus = (UINT32)Status;
+-  if (!EFI_ERROR (Status) && (Len >= sizeof (Buf)) && (Buf[0] == RPI_MBOX_POWER_STATE_USB_HCD)) {
+-    St.LegacyGetState = Buf[1];
+-    St.Final = ((Buf[1] & (BIT0 | BIT1)) == BIT0) ? 1 : 0;
+-  } else if (!EFI_ERROR (Status)) {
+-    Status = EFI_PROTOCOL_ERROR;
+-    St.LegacyGetStatus = (UINT32)Status;
+-  }
+-  if (EFI_ERROR (Status)) {
+-    // No read-back available: trust the SET response (it carries the new state).
+-    St.Final = (St.LegacySetStatus == (UINT32)EFI_SUCCESS) ? 1 : 0;
+-  }
+-  DEBUG ((DEBUG_INFO, "USB HCD power: GET_POWER_STATE(%u): %r state 0x%x len %u\n",
+-    RPI_MBOX_POWER_STATE_USB_HCD, Status, St.LegacyGetState, Len));
+ 
+-  if (!St.Final) {
+-    Buf[0] = USB_HCD_DOMAIN_NEW_ID;
+-    Buf[1] = 1;
+-    Status = Firmware->Property (RPI_MBOX_SET_DOMAIN_STATE, Buf, sizeof (Buf), sizeof (Buf), NULL);
+-    St.DomainSetStatus = (UINT32)Status;
+-    DEBUG ((EFI_ERROR (Status) ? DEBUG_ERROR : DEBUG_INFO,
+-      "USB HCD power: SET_DOMAIN_STATE(%u, 1): %r\n", USB_HCD_DOMAIN_NEW_ID, Status));
+-
+-    Buf[0] = USB_HCD_DOMAIN_NEW_ID;
+-    Buf[1] = MAX_UINT32;
+-    Len = 0;
+-    Status = Firmware->Property (RPI_MBOX_GET_DOMAIN_STATE, Buf, sizeof (Buf), sizeof (Buf), &Len);
+-    St.DomainGetStatus = (UINT32)Status;
+-    if (!EFI_ERROR (Status) && (Len >= sizeof (Buf)) && (Buf[0] == USB_HCD_DOMAIN_NEW_ID)) {
+-      St.DomainGetState = Buf[1];
+-      St.Final = (Buf[1] == 1) ? 1 : 0;
+-    }
+-    DEBUG ((DEBUG_INFO, "USB HCD power: GET_DOMAIN_STATE(%u): %r state 0x%x\n",
+-      USB_HCD_DOMAIN_NEW_ID, Status, St.DomainGetState));
+-  }
+-
+-  DEBUG ((St.Final ? DEBUG_INFO : DEBUG_ERROR, "USB HCD power domain is %a\n",
+-    St.Final ? "on" : "NOT on"));
+-
+-  // Volatile diagnostic, readable from the UEFI shell (dmpstore) or the OS.
+-  gRT->SetVariable (L"UsbHcdPowerStatus", &gRpiPlatformFormSetGuid,
+-    EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS,
+-    sizeof (St), &St);
+-}
+-
+ STATIC
+ VOID
+ EFIAPI
+@@ -944,12 +848,16 @@
+     );
+ 
+   if (mIsAcpiEnabled) {
+-    // The DWC2 (ACPI USB0) must be powered before an OS driver touches it.
++    // DWC2 (ACPI USB0) power domain: only when armed by USBPWR.ARM on the
++    // boot volume (one shot, logged to USBPWR.LOG), see UsbHcdPower.c.
+     // With a device tree, Linux does this itself through its power domain.
+     if (RPI_USB_HCD_POWER_ON) {
+-      PowerOnUsbHcd ();
++      UsbHcdPowerReadyToBoot ();
+     }
+     InstallAcpiTables ();
++    if (RPI_USB_HCD_POWER_ON) {
++      UsbHcdPowerLog ("ACPI tables installed, leaving ReadyToBoot");
++    }
+   } else {
+     // FDT installation is done by FdtDxe.
+   }
+--- a/Platform/RaspberryPi/RPi5/Drivers/RpiPlatformDxe/RpiPlatformDxe.inf
++++ b/Platform/RaspberryPi/RPi5/Drivers/RpiPlatformDxe/RpiPlatformDxe.inf
+@@ -23,6 +23,7 @@
+   PciMemory.c
+   Rp1Handoff.c
+   Peripherals.c
++  UsbHcdPower.c
+ 
+ [Packages]
+   MdePkg/MdePkg.dec
+@@ -49,6 +50,9 @@
+   HiiLib
+   IoLib
+   MemoryAllocationLib
++  PcdLib
++  PrintLib
++  TimerLib
+   PeCoffGetEntryPointLib
+   UefiLib
+   UefiBootServicesTableLib
+@@ -68,9 +72,11 @@
+   gRp1BusProtocolGuid                         ## CONSUMES
+   gEfiPciIoProtocolGuid                       ## CONSUMES
+   gBcm2712PciePlatformProtocolGuid            ## PRODUCES
++  gEfiSimpleFileSystemProtocolGuid            ## CONSUMES (USBPWR.ARM / USBPWR.LOG)
+ 
+ [Pcd]
+   gRaspberryPiTokenSpaceGuid.PcdSystemTableMode
++  gEfiMdeModulePkgTokenSpaceGuid.PcdFirmwareVersionString
+ 
+ [Depex]
+   gEfiVariableArchProtocolGuid
+--- a/Platform/RaspberryPi/RPi5/RPi5.dsc
++++ b/Platform/RaspberryPi/RPi5/RPi5.dsc
+@@ -54,8 +54,9 @@
+ !endif
+ 
+   #
+-  # Switch on the BCM2712 DWC2 ("USB") firmware power domain at ReadyToBoot
+-  # in ACPI mode (1), or leave it as the VPU firmware left it (0).
++  # BCM2712 DWC2 ("USB") firmware power domain at ReadyToBoot in ACPI mode:
++  # 1 = only when armed by USBPWR.ARM on the boot volume (one shot, logged to
++  # USBPWR.LOG; see RpiPlatformDxe/UsbHcdPower.c), 0 = code left out.
+   #
+   DEFINE RPI_USB_HCD_POWER_ON    = 1
+ 
+--- /dev/null
++++ b/Platform/RaspberryPi/RPi5/Drivers/RpiPlatformDxe/UsbHcdPower.c
+@@ -0,0 +1,296 @@
++/** @file
++ *
++ *  BCM2712 DWC2 ("USB", ACPI USB0 / RPI101A) firmware power domain, switched
++ *  on at ReadyToBoot ONLY when armed by a file on the boot volume, with every
++ *  step appended to a log file on the same volume (survives power cuts).
++ *
++ *  Arm: create \USBPWR.ARM on the FAT volume that holds RPI_EFI.fd, content
++ *  one digit (mode). The file is deleted (and the volume flushed) BEFORE any
++ *  mailbox call, so a hang can never repeat on the next boot.
++ *    1  legacy SET_POWER_STATE(3, on) without the "wait" bit (as Linux
++ *       raspberrypi-power does), then poll GET_POWER_STATE every 10 ms
++ *    2  legacy SET_POWER_STATE(3, on|wait) (what usb1 did), then GET
++ *    3  SET_DOMAIN_STATE(7, 1), then GET_DOMAIN_STATE
++ *    4  read only: GET_POWER_STATE(3) and GET_DOMAIN_STATE(7), no SET
++ *  Log: \USBPWR.LOG, one line per step (time, step, EFI status, firmware
++ *  response word, state, elapsed us). Written only when armed or when the
++ *  log file already exists (create an empty one to log every boot).
++ *
++ *  Copyright (c) 2026, rpi-windows-arm64-drivers contributors.
++ *
++ *  SPDX-License-Identifier: BSD-2-Clause-Patent
++ *
++ **/
++
++#include <Uefi.h>
++#include <Guid/RpiPlatformFormSetGuid.h>
++#include <IndustryStandard/RpiMbox.h>
++#include <Library/BaseLib.h>
++#include <Library/BaseMemoryLib.h>
++#include <Library/DebugLib.h>
++#include <Library/MemoryAllocationLib.h>
++#include <Library/PrintLib.h>
++#include <Library/TimerLib.h>
++#include <Library/UefiBootServicesTableLib.h>
++#include <Library/UefiRuntimeServicesTableLib.h>
++#include <Protocol/RpiFirmware.h>
++#include <Protocol/SimpleFileSystem.h>
++
++#include "UsbHcdPower.h"
++
++#define USB_HCD_LEGACY_ID   3           // RPI_MBOX_POWER_STATE_USB_HCD
++#define USB_HCD_DOMAIN_ID   (6 + 1)     // RPI_POWER_DOMAIN_USB + 1
++#define ARM_FILE            L"USBPWR.ARM"
++#define LOG_FILE            L"USBPWR.LOG"
++
++STATIC EFI_FILE_PROTOCOL  *mRoot;
++STATIC BOOLEAN            mLogging;
++STATIC UINT32             mMode;
++
++typedef struct {              // volatile UsbHcdPowerStatus, version 2
++  UINT32    Version;          // 2
++  UINT32    Mode;             // 0 not armed
++  UINT32    Final;            // 1 = domain reported on
++  UINT32    SetStatus;        // low 32 bits of EFI_STATUS of the SET, ~0 if none
++  UINT32    SetResponse;      // firmware response word of the SET
++  UINT32    SetState;         // state word returned by the SET
++  UINT32    GetState;         // last GET state, ~0 if none
++  UINT32    Polls;
++} USB_HCD_POWER_STATUS2;
++
++STATIC USB_HCD_POWER_STATUS2  mSt;
++
++STATIC
++EFI_FILE_PROTOCOL *
++OpenBootVolume (
++  VOID
++  )
++{
++  EFI_HANDLE                       *Handles;
++  UINTN                            Count;
++  UINTN                            Index;
++  EFI_SIMPLE_FILE_SYSTEM_PROTOCOL  *Fs;
++  EFI_FILE_PROTOCOL                *Root;
++  EFI_FILE_PROTOCOL                *File;
++
++  if (EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEfiSimpleFileSystemProtocolGuid, NULL, &Count, &Handles))) {
++    return NULL;
++  }
++  for (Index = 0; Index < Count; Index++) {
++    if (EFI_ERROR (gBS->HandleProtocol (Handles[Index], &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Fs)) ||
++        EFI_ERROR (Fs->OpenVolume (Fs, &Root))) {
++      continue;
++    }
++    if (!EFI_ERROR (Root->Open (Root, &File, L"RPI_EFI.fd", EFI_FILE_MODE_READ, 0))) {
++      File->Close (File);
++      FreePool (Handles);
++      return Root;
++    }
++    Root->Close (Root);
++  }
++  FreePool (Handles);
++  return NULL;
++}
++
++STATIC
++VOID
++LogLine (
++  IN CONST CHAR8  *Format,
++  ...
++  )
++{
++  CHAR8              Line[200];
++  UINTN              Len;
++  VA_LIST            Marker;
++  EFI_TIME           Now;
++  EFI_FILE_PROTOCOL  *File;
++
++  if (!mLogging || (mRoot == NULL)) {
++    return;
++  }
++  if (EFI_ERROR (gRT->GetTime (&Now, NULL))) {
++    ZeroMem (&Now, sizeof (Now));
++  }
++  Len = AsciiSPrint (Line, sizeof (Line), "%04u-%02u-%02u %02u:%02u:%02u ",
++          Now.Year, Now.Month, Now.Day, Now.Hour, Now.Minute, Now.Second);
++  VA_START (Marker, Format);
++  Len += AsciiVSPrint (Line + Len, sizeof (Line) - Len, Format, Marker);
++  VA_END (Marker);
++  Len += AsciiSPrint (Line + Len, sizeof (Line) - Len, "\r\n");
++
++  if (EFI_ERROR (mRoot->Open (mRoot, &File, LOG_FILE,
++                   EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_CREATE, 0))) {
++    return;
++  }
++  File->SetPosition (File, MAX_UINT64);   // end of file
++  File->Write (File, &Len, Line);
++  File->Flush (File);
++  File->Close (File);
++}
++
++// 0 = not armed. Deletes the arm file and flushes before returning a mode.
++STATIC
++UINT32
++ConsumeArm (
++  VOID
++  )
++{
++  EFI_FILE_PROTOCOL  *File;
++  CHAR8              Buf[8];
++  UINTN              Size;
++  UINT32             Mode;
++  EFI_STATUS         Status;
++
++  if (EFI_ERROR (mRoot->Open (mRoot, &File, ARM_FILE, EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0))) {
++    return 0;
++  }
++  Size = sizeof (Buf);
++  ZeroMem (Buf, sizeof (Buf));
++  Status = File->Read (File, &Size, Buf);
++  Mode = (!EFI_ERROR (Status) && (Size > 0) && (Buf[0] >= '1') && (Buf[0] <= '4')) ? (UINT32)(Buf[0] - '0') : 0;
++  Status = File->Delete (File);           // closes the handle
++  mRoot->Flush (mRoot);
++  if (EFI_ERROR (Status)) {
++    // could not disarm: refuse to act, a hang would repeat on every boot
++    mLogging = TRUE;
++    LogLine ("arm file present (mode %u) but delete failed: %r; NOT acting", Mode, Status);
++    return 0;
++  }
++  return Mode;
++}
++
++STATIC
++EFI_STATUS
++Call (
++  IN     RASPBERRY_PI_FIRMWARE_PROTOCOL  *Fw,
++  IN     CONST CHAR8                     *What,
++  IN     UINT32                          Tag,
++  IN     UINT32                          Id,
++  IN     UINT32                          Value,
++  OUT    UINT32                          *State,
++  OUT    UINT32                          *Response
++  )
++{
++  UINT32      Buf[2];
++  UINT32      Len;
++  UINT64      T0;
++  UINT64      Us;
++  EFI_STATUS  Status;
++
++  Buf[0] = Id;
++  Buf[1] = Value;
++  Len = 0;
++  *Response = MAX_UINT32;
++  LogLine ("%a: tag 0x%x id %u value 0x%x ...", What, Tag, Id, Value);
++  T0 = GetPerformanceCounter ();
++  Status = Fw->Property (Tag, Buf, sizeof (Buf), sizeof (Buf), &Len, Response);
++  Us = DivU64x32 (GetTimeInNanoSecond (GetPerformanceCounter () - T0), 1000);
++  *State = (!EFI_ERROR (Status) && (Len >= sizeof (Buf)) && (Buf[0] == Id)) ? Buf[1] : MAX_UINT32;
++  LogLine ("%a: %r resp 0x%08x len %u id %u state 0x%x (%lu us)", What, Status, *Response, Len, Buf[0], *State, Us);
++  return Status;
++}
++
++STATIC
++VOID
++SaveStatus (
++  VOID
++  )
++{
++  gRT->SetVariable (L"UsbHcdPowerStatus", &gRpiPlatformFormSetGuid,
++    EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS, sizeof (mSt), &mSt);
++}
++
++VOID
++UsbHcdPowerReadyToBoot (
++  VOID
++  )
++{
++  RASPBERRY_PI_FIRMWARE_PROTOCOL  *Fw;
++  EFI_FILE_PROTOCOL               *Probe;
++  UINT32                          State;
++  UINT32                          Resp;
++  UINT32                          Index;
++  EFI_STATUS                      Status;
++
++  SetMem (&mSt, sizeof (mSt), 0xFF);
++  mSt.Version = 2;
++  mSt.Mode = 0;
++  mSt.Final = 0;
++  mSt.Polls = 0;
++
++  mRoot = OpenBootVolume ();
++  if (mRoot == NULL) {
++    DEBUG ((DEBUG_ERROR, "UsbHcdPower: boot volume with RPI_EFI.fd not found\n"));
++    SaveStatus ();
++    return;
++  }
++  if (!EFI_ERROR (mRoot->Open (mRoot, &Probe, LOG_FILE, EFI_FILE_MODE_READ, 0))) {
++    Probe->Close (Probe);
++    mLogging = TRUE;
++  }
++  mMode = ConsumeArm ();
++  mSt.Mode = mMode;
++  if (mMode != 0) {
++    mLogging = TRUE;
++  }
++  LogLine ("---- ReadyToBoot, %s, mode %u", (CHAR16 *)PcdGetPtr (PcdFirmwareVersionString), mMode);
++  if (mMode == 0) {
++    SaveStatus ();
++    return;
++  }
++
++  Status = gBS->LocateProtocol (&gRaspberryPiFirmwareProtocolGuid, NULL, (VOID **)&Fw);
++  if (EFI_ERROR (Status)) {
++    LogLine ("no firmware protocol: %r", Status);
++    SaveStatus ();
++    return;
++  }
++
++  switch (mMode) {
++    case 1:
++    case 2:
++      Status = Call (Fw, "SET_POWER_STATE", RPI_MBOX_SET_POWER_STATE, USB_HCD_LEGACY_ID,
++                 (mMode == 1) ? RPI_MBOX_POWER_STATE_ENABLE : (RPI_MBOX_POWER_STATE_ENABLE | RPI_MBOX_POWER_STATE_WAIT),
++                 &State, &Resp);
++      mSt.SetStatus = (UINT32)Status;
++      mSt.SetResponse = Resp;
++      mSt.SetState = State;
++      for (Index = 0; Index < 50; Index++) {
++        Status = Call (Fw, "GET_POWER_STATE", RPI_MBOX_GET_POWER_STATE, USB_HCD_LEGACY_ID, MAX_UINT32, &State, &Resp);
++        mSt.Polls++;
++        mSt.GetState = State;
++        if (EFI_ERROR (Status) || ((State & 3) == 1)) {
++          break;
++        }
++        gBS->Stall (10000);
++      }
++      mSt.Final = (!EFI_ERROR (Status) && ((State & 3) == 1)) ? 1 : 0;
++      break;
++    case 3:
++      Status = Call (Fw, "SET_DOMAIN_STATE", RPI_MBOX_SET_DOMAIN_STATE, USB_HCD_DOMAIN_ID, 1, &State, &Resp);
++      mSt.SetStatus = (UINT32)Status;
++      mSt.SetResponse = Resp;
++      mSt.SetState = State;
++      Status = Call (Fw, "GET_DOMAIN_STATE", RPI_MBOX_GET_DOMAIN_STATE, USB_HCD_DOMAIN_ID, MAX_UINT32, &State, &Resp);
++      mSt.Polls = 1;
++      mSt.GetState = State;
++      mSt.Final = (!EFI_ERROR (Status) && (State == 1)) ? 1 : 0;
++      break;
++    default:  // 4: read only
++      Call (Fw, "GET_POWER_STATE", RPI_MBOX_GET_POWER_STATE, USB_HCD_LEGACY_ID, MAX_UINT32, &State, &Resp);
++      mSt.GetState = State;
++      Call (Fw, "GET_DOMAIN_STATE", RPI_MBOX_GET_DOMAIN_STATE, USB_HCD_DOMAIN_ID, MAX_UINT32, &State, &Resp);
++      mSt.Polls = 2;
++      break;
++  }
++  LogLine ("result: final %u", mSt.Final);
++  SaveStatus ();
++}
++
++VOID
++UsbHcdPowerLog (
++  IN CONST CHAR8  *Message
++  )
++{
++  LogLine ("%a", Message);
++}
+--- /dev/null
++++ b/Platform/RaspberryPi/RPi5/Drivers/RpiPlatformDxe/UsbHcdPower.h
+@@ -0,0 +1,8 @@
++/** @file
++ *  SPDX-License-Identifier: BSD-2-Clause-Patent
++ **/
++#ifndef USB_HCD_POWER_H_
++#define USB_HCD_POWER_H_
++VOID UsbHcdPowerReadyToBoot (VOID);
++VOID UsbHcdPowerLog (IN CONST CHAR8 *Message);
++#endif
