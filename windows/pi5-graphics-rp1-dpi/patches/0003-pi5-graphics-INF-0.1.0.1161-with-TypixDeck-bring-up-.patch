@@ -1,0 +1,53 @@
+From 1f97fd39026cdc37a91be24952ae8b7b5a8197ad Mon Sep 17 00:00:00 2001
+From: TypixDeck <typixdeck@users.noreply.local>
+Date: Tue, 1 Dec 2026 05:24:26 -0400
+Subject: [PATCH 3/3] pi5-graphics: INF 0.1.0.1161 with TypixDeck bring-up
+ defaults
+
+BootGate=1, Rp1Dpi=1, Rp1DpiPollUs=2000, Rp1DpiMaskHvsIrq=1,
+Rp1DpiDmaLimitMB=3072; device name "Pi 5 V3D (TypixDeck RP1 DPI)".
+---
+ pi5-graphics/pi5graphics.inf | 15 +++++++++++++--
+ 1 file changed, 13 insertions(+), 2 deletions(-)
+
+diff --git a/pi5-graphics/pi5graphics.inf b/pi5-graphics/pi5graphics.inf
+index 9e702db..ee77f6a 100644
+--- a/pi5-graphics/pi5graphics.inf
++++ b/pi5-graphics/pi5graphics.inf
+@@ -3,7 +3,7 @@ Signature="$WINDOWS NT$"
+ Class=Display
+ ClassGuid={4d36e968-e325-11ce-bfc1-08002be10318}
+ Provider=%Provider%
+-DriverVer=09/27/2026,0.1.0.161
++DriverVer=12/01/2026,0.1.0.1161
+ CatalogFile=pi5graphics.cat
+ PnpLockdown=1
+ [Manufacturer]
+@@ -47,12 +47,23 @@ KmdfService=Pi5GraphicsPower,PowerWdf
+ [PowerWdf]
+ KmdfLibraryVersion=1.33
+ [Service]
++AddReg=ServiceReg
+ DisplayName=%Device%
+ ServiceType=1
+ StartType=3
+ ErrorControl=1
+ LoadOrderGroup=Video
+ ServiceBinary=%13%\Pi5Graphics.sys
++; TypixDeck bring-up defaults (see scripts/cm5_windows/gpu/dpi_target/README.md).
++; BootGate=1: the adapter starts only while the volatile Parameters\Session
++; key has Enable=1 (tools\arm.ps1); any reboot closes the gate again.
++[ServiceReg]
++HKR,Parameters,BootGate,0x00010001,1
++HKR,Parameters,EnableAtBoot,0x00010001,0
++HKR,Parameters,Rp1Dpi,0x00010001,1
++HKR,Parameters,Rp1DpiPollUs,0x00010001,2000
++HKR,Parameters,Rp1DpiMaskHvsIrq,0x00010001,1
++HKR,Parameters,Rp1DpiDmaLimitMB,0x00010001,3072
+ [Strings]
+ Provider="RPi5 UEFI project"
+-Device="Pi 5 V3D"
++Device="Pi 5 V3D (TypixDeck RP1 DPI)"
+-- 
+2.54.0 (Apple Git-157)
+

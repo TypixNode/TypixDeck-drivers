@@ -1,0 +1,228 @@
+From a906f911464b3b3354a0940681128fb01a44b595 Mon Sep 17 00:00:00 2001
+From: TypixDeck <typixdeck@users.noreply.local>
+Date: Tue, 1 Dec 2026 08:10:16 -0400
+Subject: [PATCH] pi5-graphics: one-shot boot enable, DDI counters, no black
+ handback; INF 0.1.0.1163
+
+- Parameters\EnableOnce=1 opens the boot gate for exactly one AddDevice.
+  ConsumeEnableOnce runs first in AddDevice: ZwDeleteValueKey + ZwFlushKey
+  and a re-read must all succeed, otherwise the gate stays closed (trace 172).
+  Gate diagnostics record gains a 5th field (once).
+- PI5_DDI_STATUS escape (magic P5DD, 128 bytes): Present, SetVidPnSourceAddress,
+  SubmitCommand, Render, CommitVidPn, CreateDevice, CreateAllocation,
+  ControlInterrupt on/off, error counts, last source address/id/flags,
+  V3D jobs submitted/completed, fault, once-consumed.
+- RP1 DPI Stop copies the front buffer back to the GOP framebuffer only
+  when something was presented after StartDevice (Presents > 1).
+---
+ pi5-graphics/display/pi5-display-abi.h | 16 +++++++++++
+ pi5-graphics/display/pi5-rp1-dpi.cxx   |  5 +++-
+ pi5-graphics/kmd/display.inc           | 20 ++++++++++++--
+ pi5-graphics/kmd/driver.cpp            | 37 +++++++++++++++++++++++---
+ pi5-graphics/pi5graphics.inf           |  2 +-
+ 5 files changed, 72 insertions(+), 8 deletions(-)
+
+diff --git a/pi5-graphics/display/pi5-display-abi.h b/pi5-graphics/display/pi5-display-abi.h
+index a6d9ce7..1f6b3e4 100644
+--- a/pi5-graphics/display/pi5-display-abi.h
++++ b/pi5-graphics/display/pi5-display-abi.h
+@@ -85,3 +85,19 @@ struct PI5_NATIVE_STATUS {
+     PI5_DISPLAY_STATUS Scanout[2];
+     uint32_t GridValid[2],Grid[2][96*54];
+ };
++
++// TypixDeck bring-up: DDI call counters (escape, magic P5DD). Index map:
++// 0 Present, 1 PresentDisplayOnly (not exported by this full WDDM driver),
++// 2 SetVidPnSourceAddress, 3 SubmitCommand, 4 Render, 5 CommitVidPn,
++// 6 CreateDevice, 7 CreateAllocation, 8 ControlInterrupt(enable), 9 ControlInterrupt(disable),
++// 10 Present returning an error, 11 SetVidPnSourceAddress returning an error, 12 Escape.
++#define PI5_DDI_QUERY_MAGIC 0x50354444u
++struct PI5_DDI_STATUS {
++    uint32_t Magic,Version;
++    uint32_t Calls[16];
++    uint64_t LastSourceAddress;      // last SetVidPnSourceAddress PrimaryAddress (segment offset)
++    uint32_t LastSourceId,LastSourceFlags;
++    uint32_t JobsSubmitted,JobsCompleted,Fault,OnceConsumed;
++    uint32_t Reserved[6];
++};
++static_assert(sizeof(PI5_DDI_STATUS)==128,"ddi diagnostic layout");
+diff --git a/pi5-graphics/display/pi5-rp1-dpi.cxx b/pi5-graphics/display/pi5-rp1-dpi.cxx
+index d2c1bb3..b6d2783 100644
+--- a/pi5-graphics/display/pi5-rp1-dpi.cxx
++++ b/pi5-graphics/display/pi5-rp1-dpi.cxx
+@@ -514,7 +514,10 @@ NTSTATUS PI5_RP1_DPI::Stop(){
+         InterlockedExchange(&Owned,0);
+         // Hand the firmware framebuffer back with the last picture in it, then
+         // point the DMA at it again (the next owner is Basic Display).
+-        if(PostBuffer&&Buffer){
++        // Only hand back a picture someone actually presented: the first
++        // scanout after StartDevice is a fresh (black) primary, and copying it
++        // would leave the panel black until Basic Display repaints.
++        if(PostBuffer&&Buffer&&Presents>1){
+             auto pixels=static_cast<volatile ULONG*>(Framebuffer());
+             for(ULONG y=0;y<Height;++y)for(ULONG x=0;x<Width;++x)
+                 PostBuffer[SIZE_T(y)*OriginalDisplay.Pitch/4+x]=pixels[SIZE_T(y)*Pitch/4+x];
+diff --git a/pi5-graphics/kmd/display.inc b/pi5-graphics/kmd/display.inc
+index 2204c1f..797bbf7 100644
+--- a/pi5-graphics/kmd/display.inc
++++ b/pi5-graphics/kmd/display.inc
+@@ -64,7 +64,9 @@ static NTSTATUS PresentReferences(Device*d,Dma*out,const DXGK_ALLOCATIONLIST*lis
+     for(UINT i=0;i<p->count;++i){const RECT&r=p->rects[i];if(!RectInside(r,dst)||r.left<p->destination.left||r.top<p->destination.top||r.right>p->destination.right||r.bottom>p->destination.bottom)return STATUS_INVALID_PARAMETER;}
+     return STATUS_SUCCESS;
+ }
+-static NTSTATUS APIENTRY FullPresent(HANDLE context,DXGKARG_PRESENT*a){
++static NTSTATUS APIENTRY FullPresentImpl(HANDLE context,DXGKARG_PRESENT*a);
++static NTSTATUS APIENTRY FullPresent(HANDLE context,DXGKARG_PRESENT*a){PI5_COUNT(0);NTSTATUS s=FullPresentImpl(context,a);if(!NT_SUCCESS(s))PI5_COUNT(10);return s;}
++static NTSTATUS APIENTRY FullPresentImpl(HANDLE context,DXGKARG_PRESENT*a){
+     auto c=static_cast<Context*>(context);
+     if(!a->pDmaBuffer&&c->device->adapter->mmioFlips){
+         if(!a->Flags.Flip||a->Flags.Blt||a->Flags.ColorFill||(a->Flags.Value&~15u)||!a->pAllocationList||a->MultipassOffset)return Pi5Trace(143,STATUS_NOT_SUPPORTED,a->Flags.Value);
+@@ -118,7 +120,11 @@ static NTSTATUS APIENTRY StandardAllocation(HANDLE,DXGKARG_GETSTANDARDALLOCATION
+     info.RefreshNumerator=refresh.Numerator;info.RefreshDenominator=refresh.Denominator;
+     if(!pi5::ValidateAllocation(info))return STATUS_INVALID_PARAMETER;RtlCopyMemory(a->pAllocationPrivateDriverData,&info,sizeof(info));RtlCopyMemory(a->pResourcePrivateDriverData,&info,sizeof(info));if(pitch)*pitch=row;return Pi5Trace(139,STATUS_SUCCESS,a->StandardAllocationType,format);
+ }
++static NTSTATUS APIENTRY SourceAddressImpl(HANDLE adapter,const DXGKARG_SETVIDPNSOURCEADDRESS*p);
+ static NTSTATUS APIENTRY SourceAddress(HANDLE adapter,const DXGKARG_SETVIDPNSOURCEADDRESS*p){
++    PI5_COUNT(2);InterlockedExchange64(&ddiLastSource,p->PrimaryAddress.QuadPart);InterlockedExchange(&ddiLastSourceId,static_cast<LONG>(p->VidPnSourceId));InterlockedExchange(&ddiLastSourceFlags,static_cast<LONG>(p->Flags.Value));
++    NTSTATUS s=SourceAddressImpl(adapter,p);if(!NT_SUCCESS(s))PI5_COUNT(11);return s;}
++static NTSTATUS APIENTRY SourceAddressImpl(HANDLE adapter,const DXGKARG_SETVIDPNSOURCEADDRESS*p){
+     auto a=static_cast<Adapter*>(adapter);if(p->VidPnSourceId>=MAX_VIEWS||a->stopping||!a->display->SourceNative(p->VidPnSourceId).Active())return STATUS_INVALID_PARAMETER;
+     if(p->PrimarySegment!=1)return STATUS_NOT_SUPPORTED;const auto&mode=a->display->GetCurrentMode(p->VidPnSourceId)->DispInfo;
+     if(!Range(a,p->PrimaryAddress.QuadPart,SIZE_T(mode.Pitch)*mode.Height))return STATUS_INVALID_PARAMETER;
+@@ -143,6 +149,15 @@ static NTSTATUS APIENTRY SourceAddress(HANDLE adapter,const DXGKARG_SETVIDPNSOUR
+     UnlockPrimary(a);UnlockGpu(a);return Pi5Trace(140,status,p->PrimaryAddress.LowPart,p->Flags.Value);
+ }
+ static NTSTATUS APIENTRY FullEscape(HANDLE adapter,const DXGKARG_ESCAPE*e){
++    PI5_COUNT(12);
++    if(e->pPrivateDriverData&&e->PrivateDriverDataSize==sizeof(PI5_DDI_STATUS)&&static_cast<PI5_DDI_STATUS*>(e->pPrivateDriverData)->Magic==PI5_DDI_QUERY_MAGIC){
++        auto p=static_cast<PI5_DDI_STATUS*>(e->pPrivateDriverData);auto a=static_cast<Adapter*>(adapter);
++        RtlZeroMemory(p,sizeof(*p));p->Magic=PI5_DDI_QUERY_MAGIC;p->Version=1;
++        for(UINT i=0;i<RTL_NUMBER_OF(p->Calls);++i)p->Calls[i]=static_cast<ULONG>(ddiCalls[i]);
++        p->LastSourceAddress=static_cast<ULONGLONG>(InterlockedCompareExchange64(&ddiLastSource,0,0));p->LastSourceId=static_cast<ULONG>(ddiLastSourceId);p->LastSourceFlags=static_cast<ULONG>(ddiLastSourceFlags);
++        p->JobsSubmitted=static_cast<ULONG>(a->submitted);p->JobsCompleted=static_cast<ULONG>(a->completed);p->Fault=static_cast<ULONG>(a->fault);p->OnceConsumed=static_cast<ULONG>(onceConsumed);
++        return STATUS_SUCCESS;
++    }
+     if(e->PrivateDriverDataSize==sizeof(Pi5SchedulerStatus))return SchedulerEscape(adapter,e);
+ #if DBG
+     if(e->pPrivateDriverData&&e->PrivateDriverDataSize==sizeof(PI5_NATIVE_STATUS)){
+@@ -197,6 +212,7 @@ static NTSTATUS APIENTRY FullEscape(HANDLE adapter,const DXGKARG_ESCAPE*e){
+     static_cast<Adapter*>(adapter)->display->PostNative().Snapshot(p);return STATUS_SUCCESS;
+ }
+ static NTSTATUS APIENTRY FullCommit(HANDLE adapter,const DXGKARG_COMMITVIDPN *request){
++    PI5_COUNT(5);
+     auto a=static_cast<Adapter*>(adapter);if(request->AffectedVidPnSourceId>=MAX_VIEWS)return STATUS_INVALID_PARAMETER;
+     LockGpu(a);NTSTATUS s=a->display->CommitVidPn(request);
+     if(s==STATUS_SUCCESS){
+@@ -208,7 +224,7 @@ static NTSTATUS APIENTRY FullCommit(HANDLE adapter,const DXGKARG_COMMITVIDPN *re
+     }
+     UnlockGpu(a);return s;
+ }
+-static NTSTATUS APIENTRY FullControl(HANDLE adapter,DXGK_INTERRUPT_TYPE type,BOOLEAN enable){auto a=static_cast<Adapter*>(adapter);LockGpu(a);NTSTATUS s=a->display->ControlInterrupt(type,enable);UnlockGpu(a);return s;}
++static NTSTATUS APIENTRY FullControl(HANDLE adapter,DXGK_INTERRUPT_TYPE type,BOOLEAN enable){PI5_COUNT(enable?8:9);auto a=static_cast<Adapter*>(adapter);LockGpu(a);NTSTATUS s=a->display->ControlInterrupt(type,enable);UnlockGpu(a);return s;}
+ static NTSTATUS APIENTRY FullScanline(HANDLE adapter,DXGKARG_GETSCANLINE*p){auto a=static_cast<Adapter*>(adapter);if(p->VidPnTargetId>=MAX_CHILDREN||!a->display->Native(p->VidPnTargetId).Active())return STATUS_INVALID_PARAMETER;ULONG line=a->display->Native(p->VidPnTargetId).Scanline();p->InVerticalBlank=line>=a->display->Native(p->VidPnTargetId).HeightPixels();p->ScanLine=p->InVerticalBlank?0:line;return STATUS_SUCCESS;}
+ static NTSTATUS APIENTRY ReleasePost(PVOID adapter,D3DDDI_VIDEO_PRESENT_TARGET_ID target,DXGK_DISPLAY_INFORMATION*info){auto a=static_cast<Adapter*>(adapter);if(target>=MAX_CHILDREN||!info)return STATUS_INVALID_PARAMETER;*info=a->display->PostNative().PostDisplay();info->TargetId=a->display->m_PostTarget;a->releasePost=1;return Stop(a);}
+ static VOID APIENTRY SystemDisplayWrite(PVOID adapter,PVOID source,UINT width,UINT height,UINT stride,UINT x,UINT y){
+diff --git a/pi5-graphics/kmd/driver.cpp b/pi5-graphics/kmd/driver.cpp
+index 5377fe1..31ac16e 100644
+--- a/pi5-graphics/kmd/driver.cpp
++++ b/pi5-graphics/kmd/driver.cpp
+@@ -19,6 +19,12 @@ struct Dma {
+     Reference refs[PI5_MAX_REFERENCES];
+ };
+ struct Submission {Dma dma;ULONG fence,start,end,flags;};
++// TypixDeck bring-up counters (see PI5_DDI_STATUS).
++static volatile LONG ddiCalls[16];
++static volatile LONG64 ddiLastSource;
++static volatile LONG ddiLastSourceId,ddiLastSourceFlags,onceConsumed;
++#define PI5_COUNT(i) InterlockedIncrement(&ddiCalls[i])
++
+ struct Adapter {
+ #ifdef PI5_FULL_DISPLAY
+     BASIC_DISPLAY_DRIVER *display;
+@@ -355,7 +361,28 @@ static BOOLEAN KeyIsVolatile(HANDLE key){
+     if(NT_SUCCESS(status)){(void)ZwDeleteKey(probe);ZwClose(probe);}
+     return FALSE;
+ }
++// One-shot boot enable: non-volatile Parameters\\EnableOnce=1 opens the gate
++// for exactly one AddDevice. The value is deleted and the key flushed to disk
++// BEFORE anything else happens; if either step fails (or the value is still
++// readable afterwards) the gate stays closed. A crash or hang during that boot
++// therefore can never repeat: the next boot finds no EnableOnce.
++static BOOLEAN ConsumeEnableOnce(){
++    HANDLE key=OpenServiceKey(L"\\Parameters",KEY_QUERY_VALUE|KEY_SET_VALUE);
++    if(!key)return FALSE;
++    BOOLEAN consumed=FALSE;
++    if(QueryParameter(key,L"EnableOnce",0)==1){
++        UNICODE_STRING name=RTL_CONSTANT_STRING(L"EnableOnce");
++        NTSTATUS deleted=ZwDeleteValueKey(key,&name);
++        NTSTATUS flushed=NT_SUCCESS(deleted)?ZwFlushKey(key):STATUS_UNSUCCESSFUL;
++        consumed=NT_SUCCESS(deleted)&&NT_SUCCESS(flushed)&&QueryParameter(key,L"EnableOnce",0)==0;
++        Pi5Trace(172,consumed?STATUS_SUCCESS:STATUS_UNSUCCESSFUL,static_cast<ULONG>(deleted),static_cast<ULONG>(flushed));
++    }
++    ZwClose(key);
++    return consumed;
++}
+ static BOOLEAN ReadBringUpParameters(PI5_RP1_DPI_CONFIG *dpi){
++    const BOOLEAN once=ConsumeEnableOnce();
++    InterlockedExchange(&onceConsumed,once);
+     HANDLE parameters=OpenServiceKey(L"\\Parameters");
+     ULONG gate=QueryParameter(parameters,L"BootGate",1),atBoot=QueryParameter(parameters,L"EnableAtBoot",0),session=0;
+     dpi->Enabled=QueryParameter(parameters,L"Rp1Dpi",1);
+@@ -371,8 +398,8 @@ static BOOLEAN ReadBringUpParameters(PI5_RP1_DPI_CONFIG *dpi){
+         if(key){if(QueryParameter(key,L"Enable",0)==1&&KeyIsVolatile(key))session=1;ZwClose(key);}
+         ZwClose(parameters);
+     }
+-    BOOLEAN open=!gate||atBoot==1||session;
+-    ULONG record[4]={gate,atBoot,session,open};
++    BOOLEAN open=!gate||atBoot==1||session||once;
++    ULONG record[5]={gate,atBoot,session,open,once};
+     UNICODE_STRING path=RTL_CONSTANT_STRING(L"\\Registry\\Machine\\HARDWARE\\Pi5DisplayDiagnostics"),name=RTL_CONSTANT_STRING(L"Gate");
+     OBJECT_ATTRIBUTES attrs;InitializeObjectAttributes(&attrs,&path,OBJ_KERNEL_HANDLE|OBJ_CASE_INSENSITIVE,nullptr,nullptr);HANDLE diag;
+     if(NT_SUCCESS(ZwCreateKey(&diag,KEY_SET_VALUE,&attrs,0,nullptr,REG_OPTION_VOLATILE,nullptr))){(void)ZwSetValueKey(diag,&name,0,REG_BINARY,record,sizeof(record));ZwClose(diag);}
+@@ -522,11 +549,12 @@ static NTSTATUS APIENTRY Query(HANDLE h,const DXGKARG_QUERYADAPTERINFO *q){
+         if(o->pSegmentDescriptor){auto s=o->pSegmentDescriptor;RtlZeroMemory(s,sizeof(*s));s->CpuTranslatedAddress=a->physical;s->Size=a->memoryBytes;s->Flags.CpuVisible=1;s->Flags.PopulatedFromSystemMemory=1;}return STATUS_SUCCESS;}
+     return STATUS_NOT_SUPPORTED;
+ }
+-static NTSTATUS APIENTRY CreateDevice(HANDLE h,DXGKARG_CREATEDEVICE *a){auto d=static_cast<Device*>(Allocate(sizeof(Device)));if(!d)return STATUS_INSUFFICIENT_RESOURCES;d->adapter=static_cast<Adapter*>(h);d->runtime=a->hDevice;a->hDevice=d;return Pi5Trace(30,STATUS_SUCCESS);}
++static NTSTATUS APIENTRY CreateDevice(HANDLE h,DXGKARG_CREATEDEVICE *a){PI5_COUNT(6);auto d=static_cast<Device*>(Allocate(sizeof(Device)));if(!d)return STATUS_INSUFFICIENT_RESOURCES;d->adapter=static_cast<Adapter*>(h);d->runtime=a->hDevice;a->hDevice=d;return Pi5Trace(30,STATUS_SUCCESS);}
+ static NTSTATUS APIENTRY DestroyDevice(HANDLE h){Free(h);return Pi5Trace(31,STATUS_SUCCESS);}
+ static NTSTATUS APIENTRY CreateContext(HANDLE h,DXGKARG_CREATECONTEXT *a){if(a->NodeOrdinal||a->EngineAffinity!=1)return STATUS_INVALID_PARAMETER;auto c=static_cast<Context*>(Allocate(sizeof(Context)));if(!c)return STATUS_INSUFFICIENT_RESOURCES;c->device=static_cast<Device*>(h);ExInitializeFastMutex(&c->validationLock);a->hContext=c;a->ContextInfo={};a->ContextInfo.DmaBufferSize=PI5_UMD_COMMAND_BYTES;a->ContextInfo.DmaBufferPrivateDataSize=sizeof(Dma);a->ContextInfo.AllocationListSize=a->Flags.GdiContext?256:32;a->ContextInfo.PatchLocationListSize=32;return Pi5Trace(32,STATUS_SUCCESS,a->Flags.Value);}
+ static NTSTATUS APIENTRY DestroyContext(HANDLE h){Free(h);return Pi5Trace(33,STATUS_SUCCESS);}
+ static NTSTATUS APIENTRY CreateAllocation(HANDLE h,DXGKARG_CREATEALLOCATION *a){
++    PI5_COUNT(7);
+     if(a->NumAllocations!=1||!a->pAllocationInfo)return STATUS_INVALID_PARAMETER;auto out=a->pAllocationInfo;Pi5AllocationInfo info;
+     if(out->PrivateDriverDataSize!=sizeof(info)||!out->pPrivateDriverData)return Pi5Trace(40,STATUS_INVALID_PARAMETER,out->PrivateDriverDataSize);
+     RtlCopyMemory(&info,out->pPrivateDriverData,sizeof(info));if(!pi5::ValidateAllocation(info))return Pi5Trace(40,STATUS_INVALID_PARAMETER,info.Width,info.Height);
+@@ -569,6 +597,7 @@ static NTSTATUS References(Device *d,Dma *out,const DXGK_ALLOCATIONLIST *list,UI
+     return STATUS_SUCCESS;
+ }
+ static NTSTATUS APIENTRY Render(HANDLE h,DXGKARG_RENDER *a){
++    PI5_COUNT(4);
+     auto context=static_cast<Context*>(h);if(!a->pDmaBufferPrivateData||a->DmaBufferPrivateDataSize<sizeof(Dma)||a->CommandLength>PI5_UMD_COMMAND_BYTES||a->CommandLength>a->DmaSize||a->AllocationListSize<1||a->AllocationListSize>PI5_MAX_REFERENCES||a->PatchLocationListOutSize<a->AllocationListSize||a->MultipassOffset)return Pi5Trace(60,STATUS_INVALID_PARAMETER);
+     // Capture the user command once; all later validation and execution use this kernel copy.
+     __try{RtlCopyMemory(a->pDmaBuffer,a->pCommand,a->CommandLength);}__except(EXCEPTION_EXECUTE_HANDLER){return STATUS_INVALID_USER_BUFFER;}
+@@ -621,7 +650,7 @@ static NTSTATUS SubmitCommand(HANDLE h,const DXGKARG_SUBMITCOMMAND *s){
+     ULONG next=(a->tail+1)%RTL_NUMBER_OF(a->queue);if(next==a->head){KeReleaseSpinLock(&a->lock,irql);return STATUS_INSUFFICIENT_RESOURCES;}
+     a->queue[a->tail]={command,s->SubmissionFenceId,s->DmaBufferSubmissionStartOffset,s->DmaBufferSubmissionEndOffset,s->Flags.Value};a->tail=next;a->submitted=static_cast<LONG>(s->SubmissionFenceId);ULONG depth=(a->tail+RTL_NUMBER_OF(a->queue)-a->head)%RTL_NUMBER_OF(a->queue);if(depth>static_cast<ULONG>(a->queueHighWater))a->queueHighWater=static_cast<LONG>(depth);KeClearEvent(&a->idle);KeReleaseSpinLock(&a->lock,irql);KeSetEvent(&a->wake,IO_NO_INCREMENT,FALSE);return STATUS_SUCCESS;
+ }
+-static NTSTATUS APIENTRY Submit(HANDLE h,const DXGKARG_SUBMITCOMMAND*s){auto a=static_cast<Adapter*>(h);NTSTATUS result=SubmitCommand(h,s);a->diagnostics[0]=result;a->diagnostics[1]=s->Flags.Value;a->diagnostics[2]=s->SubmissionFenceId;a->diagnostics[3]=s->DmaBufferPrivateDataSize;KeMemoryBarrier();return result;}
++static NTSTATUS APIENTRY Submit(HANDLE h,const DXGKARG_SUBMITCOMMAND*s){PI5_COUNT(3);auto a=static_cast<Adapter*>(h);NTSTATUS result=SubmitCommand(h,s);a->diagnostics[0]=result;a->diagnostics[1]=s->Flags.Value;a->diagnostics[2]=s->SubmissionFenceId;a->diagnostics[3]=s->DmaBufferPrivateDataSize;KeMemoryBarrier();return result;}
+ static NTSTATUS APIENTRY Preempt(HANDLE h,const DXGKARG_PREEMPTCOMMAND *p){if(p->NodeOrdinal||p->EngineOrdinal)return STATUS_INVALID_PARAMETER;auto a=static_cast<Adapter*>(h);KIRQL irql;KeAcquireSpinLock(&a->lock,&irql);a->preempt=static_cast<LONG>(p->PreemptionFenceId);a->preemptPending=1;KeReleaseSpinLock(&a->lock,irql);KeSetEvent(&a->wake,IO_NO_INCREMENT,FALSE);return STATUS_SUCCESS;}
+ struct FenceSnapshot {Adapter*adapter;ULONG value;};
+ static BOOLEAN ReadFence(PVOID data){auto snapshot=static_cast<FenceSnapshot*>(data);snapshot->value=static_cast<ULONG>(snapshot->adapter->completed);return TRUE;}
+diff --git a/pi5-graphics/pi5graphics.inf b/pi5-graphics/pi5graphics.inf
+index f6bad97..d4db230 100644
+--- a/pi5-graphics/pi5graphics.inf
++++ b/pi5-graphics/pi5graphics.inf
+@@ -3,7 +3,7 @@ Signature="$WINDOWS NT$"
+ Class=Display
+ ClassGuid={4d36e968-e325-11ce-bfc1-08002be10318}
+ Provider=%Provider%
+-DriverVer=12/01/2026,0.1.0.1162
++DriverVer=12/01/2026,0.1.0.1163
+ CatalogFile=pi5graphics.cat
+ PnpLockdown=1
+ [Manufacturer]
+-- 
+2.54.0 (Apple Git-157)
+

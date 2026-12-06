@@ -1,0 +1,52 @@
+From 3c98a77ab23289aec1e1e077cced50ea515daa08 Mon Sep 17 00:00:00 2001
+From: TypixDeck <typixdeck@users.noreply.local>
+Date: Tue, 1 Dec 2026 07:34:29 -0400
+Subject: [PATCH] pi5-graphics: RP1 DPI running = AUTO_REPEAT + timing enables
+ (ARM self-clears)
+
+First live arm on the TypixDeck CM5: Probe returned FALSE (trace 199,
+scanout 0) because DPI CONTROL reads 0x007E6E02 while the panel is
+scanning out: the ARM trigger bit is cleared by hardware once the DMA
+runs. Match AUTO_REPEAT and the six timing enables instead, in Probe and
+in Start.
+---
+ pi5-graphics/display/pi5-rp1-dpi.cxx | 9 +++++++--
+ 1 file changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/pi5-graphics/display/pi5-rp1-dpi.cxx b/pi5-graphics/display/pi5-rp1-dpi.cxx
+index cfe367f..d2c1bb3 100644
+--- a/pi5-graphics/display/pi5-rp1-dpi.cxx
++++ b/pi5-graphics/display/pi5-rp1-dpi.cxx
+@@ -11,6 +11,11 @@ const ULONG DpiControl=0x00,DpiIrqEnable=0x04,DpiIrqFlags=0x08,DpiQos=0x0c,DpiAd
+     DpiVisible=0x18,DpiSyncWidth=0x1c,DpiBackPorch=0x20,DpiFrontPorch=0x24,DpiOmask=0x30,DpiRgbSize=0x34,
+     DpiPanics=0x38,DpiStatus=0x3c,DpiAddressHigh=0x40;
+ const ULONG DpiArm=1u<<0,DpiAutoRepeat=1u<<1,DpiHsyncLow=1u<<13,DpiVsyncLow=1u<<14,DpiTimingEnables=0x3fu<<17;
++// ARM is a start trigger: hardware clears it once the DMA runs (measured on
++// the TypixDeck CM5 under Windows: CONTROL=0x007E6E02 while the panel scans
++// out). A running output is AUTO_REPEAT plus all six timing enables.
++const ULONG DpiRunningMask=DpiAutoRepeat|DpiTimingEnables;
++inline bool DpiRunning(ULONG control){return (control&DpiRunningMask)==DpiRunningMask;}
+ const ULONG DpiDmaReady=1u<<0,DpiUnderflow=1u<<1,DpiFrameStart=1u<<2,DpiAfifoEmpty=1u<<3;
+ const ULONG VideoOutBlockId=0x24,VideoOutBlockValue=0x564f4346; // "VOCF"
+ // Display-engine interrupt sources we silence in DPI mode (DISP _CRS).
+@@ -46,7 +51,7 @@ BOOLEAN PI5_RP1_DPI::Probe(const PI5_RP1_DPI_CONFIG &config,PHYSICAL_ADDRESS *sc
+     PUCHAR sys=MapRp1(config.Bar1,Rp1Sysinfo,FALSE),cfg=nullptr,dpi=nullptr;
+     if(sys&&(Rd(sys,0)&0x0fffffffu)==0x1927u){
+         cfg=MapRp1(config.Bar1,Rp1VideoOutCfg,FALSE);dpi=MapRp1(config.Bar1,Rp1DpiDma,FALSE);
+-        if(cfg&&dpi&&Rd(cfg,VideoOutBlockId)==VideoOutBlockValue&&(Rd(dpi,DpiControl)&(DpiArm|DpiAutoRepeat))==(DpiArm|DpiAutoRepeat)){
++        if(cfg&&dpi&&Rd(cfg,VideoOutBlockId)==VideoOutBlockValue&&DpiRunning(Rd(dpi,DpiControl))){
+             running=TRUE;
+             if(scanout)scanout->QuadPart=static_cast<LONGLONG>((ULONGLONG(Rd(dpi,DpiAddressHigh))<<32)|Rd(dpi,DpiAddressLow));
+         }
+@@ -212,7 +217,7 @@ NTSTATUS PI5_RP1_DPI::Start(const DXGK_DEVICE_INFO *device,const DXGKRNL_INTERFA
+         ULONG control=Read(DpiControl);
+         ULONGLONG scanout=(ULONGLONG(Read(DpiAddressHigh))<<32)|Read(DpiAddressLow);
+         BddTrace(201,STATUS_SUCCESS,control,static_cast<ULONG>(scanout));
+-        if((control&(DpiArm|DpiAutoRepeat))!=(DpiArm|DpiAutoRepeat)||scanout!=PostAddress){s=BddTrace(202,STATUS_DEVICE_CONFIGURATION_ERROR,static_cast<ULONG>(scanout>>32),display->PhysicAddress.LowPart);goto Fail;}
++        if(!DpiRunning(control)||scanout!=PostAddress){s=BddTrace(202,STATUS_DEVICE_CONFIGURATION_ERROR,static_cast<ULONG>(scanout>>32),display->PhysicAddress.LowPart);goto Fail;}
+         ULONG visible=Read(DpiVisible);
+         if(Cols(visible)!=display->Width||Rows(visible)!=display->Height||Read(DpiStride)!=display->Pitch||((Read(DpiRgbSize)>>16)&3)!=3){
+             s=BddTrace(203,STATUS_DEVICE_CONFIGURATION_ERROR,visible,Read(DpiStride));goto Fail;}
+-- 
+2.54.0 (Apple Git-157)
+
